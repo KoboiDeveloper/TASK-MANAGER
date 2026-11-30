@@ -359,6 +359,13 @@ export class DailyTaskKpiService implements OnModuleInit {
       throw new ForbiddenException('Hanya HEAD departemen ini yang bisa mengisi realisasi');
     }
     await this.assertTarget(targetId);
+    const current = await this.prisma.dT_KPI_ENTRY.findUnique({
+      where: { targetId_nik_month: { targetId, nik, month } },
+      select: { workStatus: true },
+    });
+    if (this.workStatusOf(current?.workStatus) === 'todo') {
+      throw new BadRequestException('Realisasi belum bisa diisi selama status Belum dikerjakan');
+    }
     const saved = await this.prisma.$transaction(async (tx) => {
       const before = await tx.dT_KPI_ENTRY.findUnique({
         where: { targetId_nik_month: { targetId, nik, month } },
