@@ -12,7 +12,7 @@ import { PushService } from '../notifications/push.service';
 import { DropboxStorageService } from '../storage/dropbox.storage.service';
 import { MailService } from '../utils/mail/mail.service';
 import { DailyTaskService } from './daily-task.service';
-import { ANDI_ESCALATION, ANDI_KPIS, ANDI_NIK, KPI_CATEGORIES, KPI_METHODS } from './daily-task.seed';
+import { KPI_CATEGORIES, KPI_METHODS } from './daily-task.seed';
 
 type TargetInput = {
   id?: string;
@@ -316,7 +316,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         if (current) {
           await tx.dT_KPI_TARGET.update({
             where: { id: current.id },
-            data: data.dueDate ? { ...data, dueDay: null, dueMonth: null } : data,
+            data: data.dueDate ? { ...data, dueDay: null, dueMonth: null, dueShift: null, dueWorkday: null } : data,
           });
         } else {
           await tx.dT_KPI_TARGET.create({
@@ -427,7 +427,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (reopened && nextStatus === 'todo') {
       throw new BadRequestException('Belum dikerjakan tidak bisa dipilih setelah pembukaan disetujui');
     }
-    if (this.isPastDue(this.dueLabel(month, target.dueDay, target.dueMonth, target.dueDate)) && !reopened) {
+    if (this.isPastDue(this.targetDue(month, target)) && !reopened) {
       throw new BadRequestException('Due date target sudah lewat');
     }
     const saved = await this.prisma.$transaction(async (tx) => {
@@ -492,7 +492,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (!trimmed && files.length === 0) throw new BadRequestException('Isi keterangan atau lampirkan file');
     const target = await this.assertTarget(targetId);
     if (
-      this.isPastDue(this.dueLabel(month, target.dueDay, target.dueMonth, target.dueDate)) &&
+      this.isPastDue(this.targetDue(month, target)) &&
       !(await this.isReopened(targetId, nik, month))
     ) {
       throw new BadRequestException('Due date target sudah lewat');
@@ -647,7 +647,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     }
     if (!file?.buffer?.length) throw new BadRequestException('Unggah BA terlebih dahulu');
     const target = await this.assertTarget(targetId);
-    if (!this.isPastDue(this.dueLabel(month, target.dueDay, target.dueMonth, target.dueDate))) {
+    if (!this.isPastDue(this.targetDue(month, target))) {
       throw new BadRequestException('Target ini belum melewati due date');
     }
     const latest = await this.latestReopen(targetId, nik, month);
@@ -750,31 +750,6 @@ export class DailyTaskKpiService implements OnModuleInit {
         update: {},
       });
     }
-    const existing = await this.prisma.dT_KPI.count({ where: { ownerNik: ANDI_NIK } });
-    if (existing > 0) return;
-    for (const [index, kpi] of ANDI_KPIS.entries()) {
-      await this.prisma.dT_KPI.create({
-        data: {
-          ownerNik: ANDI_NIK,
-          title: kpi.title,
-          weight: kpi.weight,
-          breakdown: JSON.stringify(kpi.breakdown),
-          escalation: JSON.stringify(ANDI_ESCALATION),
-          sortOrder: index,
-          createdBy: ANDI_NIK,
-          targets: {
-            create: kpi.targets.map((target, targetIndex) => ({
-              text: target.text,
-              methodId: target.methodId,
-              targetValue: target.targetValue,
-              dueDay: target.due?.day ?? null,
-              dueMonth: target.due?.month ?? null,
-              sortOrder: targetIndex,
-            })),
-          },
-        },
-      });
-    }
   }
 
   private async ownsTemplate(nik: string) {
@@ -823,6 +798,11 @@ export class DailyTaskKpiService implements OnModuleInit {
         dueDate: Date | null;
         dueDay: number | null;
         dueMonth: number | null;
+        dueShift: number | null;
+        dueWorkday: number | null;
+        pointGroup: number | null;
+        pointWeight: Prisma.Decimal | number | null;
+        pointText: string | null;
         methodId: string | null;
         targetValue: Prisma.Decimal | number | null;
       }>;
@@ -841,9 +821,12 @@ export class DailyTaskKpiService implements OnModuleInit {
         .map((target) => ({
           id: target.id,
           text: target.text,
-          dueDate: this.dueLabel(month, target.dueDay, target.dueMonth, target.dueDate),
+          dueDate: this.targetDue(month, target),
           methodId: target.methodId,
           targetValue: target.targetValue == null ? null : Number(target.targetValue),
+          pointGroup: target.pointGroup,
+          pointWeight: target.pointWeight == null ? null : Number(target.pointWeight),
+          pointText: target.pointText,
         })),
     };
   }
@@ -1185,15 +1168,65 @@ export class DailyTaskKpiService implements OnModuleInit {
     });
   }
 
-  private dueLabel(month: string, dueDay: number | null, dueMonth: number | null, dueDate: Date | null) {
+  private targetDue(
+    month: string,
+    target: {
+      dueDay: number | null;
+      dueMonth: number | null;
+      dueDate: Date | null;
+      dueShift?: number | null;
+      dueWorkday?: number | null;
+    },
+  ) {
+    return this.dueLabel(
+      month,
+      target.dueDay,
+      target.dueMonth,
+      target.dueDate,
+      target.dueShift ?? null,
+      target.dueWorkday ?? null,
+    );
+  }
+
+  private dueLabel(
+    month: string,
+    dueDay: number | null,
+    dueMonth: number | null,
+    dueDate: Date | null,
+    dueShift: number | null = null,
+    dueWorkday: number | null = null,
+  ) {
     if (!month) return dueDate ? this.formatDate(dueDate) : null;
+    const [yearText, monthText] = month.split('-');
+    const year = Number(yearText);
+    const monthIndex = Number(monthText) - 1;
+    if (dueWorkday != null) {
+      const end = new Date(year, monthIndex + 1 + (dueShift ?? 0), 0);
+      return this.formatDate(this.workday(end, dueWorkday));
+    }
+    if (dueShift === 1 && dueDay) {
+      const date = new Date(year, monthIndex + 1, dueDay);
+      while (date.getDay() === 0 || date.getDay() === 6) date.setDate(date.getDate() - 1);
+      return this.formatDate(date);
+    }
     if (dueDay) {
-      const [yearText, monthText] = month.split('-');
-      const date = new Date(Number(yearText), (dueMonth ?? Number(monthText)) - 1, dueDay);
+      const date = new Date(year, (dueMonth ?? Number(monthText)) - 1, dueDay);
       while (date.getDay() === 0 || date.getDay() === 6) date.setDate(date.getDate() - 1);
       return this.formatDate(date);
     }
     return dueDate ? this.formatDate(dueDate) : null;
+  }
+
+  private workday(start: Date, days: number) {
+    const date = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+    const step = days > 0 ? 1 : -1;
+    let left = Math.abs(days);
+    while (left > 0) {
+      date.setDate(date.getDate() + step);
+      const day = date.getDay();
+      if (day !== 0 && day !== 6) left -= 1;
+    }
+    return date;
   }
 
   private formatDate(date: Date) {
