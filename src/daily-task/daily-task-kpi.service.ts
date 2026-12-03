@@ -803,6 +803,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         pointGroup: number | null;
         pointWeight: Prisma.Decimal | number | null;
         pointText: string | null;
+        pointDetail: string | null;
         methodId: string | null;
         targetValue: Prisma.Decimal | number | null;
       }>;
@@ -827,6 +828,7 @@ export class DailyTaskKpiService implements OnModuleInit {
           pointGroup: target.pointGroup,
           pointWeight: target.pointWeight == null ? null : Number(target.pointWeight),
           pointText: target.pointText,
+          pointDetail: target.pointDetail,
         })),
     };
   }

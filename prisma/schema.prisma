@@ -735,6 +735,7 @@ model DT_KPI_TARGET {
   pointGroup  Int?
   pointWeight Decimal?       @db.Decimal(8, 4)
   pointText   String?        @db.NVarChar(1000)
+  pointDetail String?        @db.NVarChar(Max)
   dueShift    Int?
   dueWorkday  Int?
   sortOrder   Int            @default(0)
