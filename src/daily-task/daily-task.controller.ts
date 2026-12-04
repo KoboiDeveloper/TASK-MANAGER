@@ -117,6 +117,43 @@ export class DailyTaskController {
     }
   }
 
+  /** Badge sidebar: agregat missing realisasi per dept (bukan sheet per NIK). */
+  @Get('missing-realisasi')
+  async missingRealisasi(
+    @Req() request: AuthRequest,
+    @Query('month') month: string,
+    @Query('departments') departments?: string,
+  ) {
+    try {
+      const profile = await this.kpiService.access(this.actor(request));
+      const wide =
+        profile.roleId === 'SUPER' || profile.roleId === 'ADMIN' || profile.kpiAdmin;
+      const fromQuery = (departments ?? '')
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean);
+      const allowed = new Set(
+        (profile.departmentIds?.length
+          ? profile.departmentIds
+          : profile.departmentId
+            ? [profile.departmentId]
+            : []
+        ).map((id) => id.trim()),
+      );
+      // Wide: hitung hanya dept yang FE minta (query). Non-wide: filter ke akses user.
+      const ids = wide
+        ? fromQuery
+        : (fromQuery.length ? fromQuery : [...allowed]).filter((id) => allowed.has(id));
+      if (!ids.length) {
+        return new CommonResponse('Daily task missing realisasi', HttpStatus.OK, []);
+      }
+      const data = await this.kpiService.missingRealisasiByDepartments(ids, month);
+      return new CommonResponse('Daily task missing realisasi', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
   @Get('departments/:id/logs')
   async logs(@Param('id') id: string, @Query('nik') nik: string | undefined, @Query('month') month: string) {
     try {

@@ -228,19 +228,100 @@ export class DailyTaskKpiService implements OnModuleInit {
             month,
             nik: { in: niks },
             targetId: { in: targetIds },
-            realisasi: { not: null },
           },
-          select: { nik: true, targetId: true, realisasi: true },
+          select: { nik: true, targetId: true, realisasi: true, workStatus: true },
         })
       : [];
     const done = new Set(
-      entries.filter((entry) => entry.realisasi?.trim()).map((entry) => `${entry.nik.trim()}|${entry.targetId}`),
+      entries
+        .filter((entry) => entry.realisasi?.trim())
+        .map((entry) => `${entry.nik.trim()}|${entry.targetId}`),
     );
+    const statusByKey = new Map(
+      entries.map((entry) => [
+        `${entry.nik.trim()}|${entry.targetId}`,
+        {
+          status: this.workStatusOf(entry.workStatus),
+          realisasi: entry.realisasi?.trim() || null,
+        },
+      ]),
+    );
+    const missingByNik = new Map<string, number>();
+    const followUpByNik = new Map<string, number>();
+    const onProgressByNik = new Map<string, number>();
+    for (const employee of employees) {
+      const nik = employee.nik.trim();
+      const kpis = personal.get(nik) ?? departmentKpis;
+      let missing = 0;
+      let followUp = 0;
+      let onProgress = 0;
+      for (const kpi of kpis) {
+        for (const target of kpi.targets) {
+          const row = statusByKey.get(`${nik}|${target.id}`);
+          const status = row?.status ?? 'todo';
+          const needsRealisasi = status === 'done' && !row?.realisasi;
+          const overdue = status !== 'done' && this.isPastDue(target.dueDate);
+          if (status === 'doing') onProgress += 1;
+          if (needsRealisasi) missing += 1;
+          if (needsRealisasi || overdue) followUp += 1;
+        }
+      }
+      missingByNik.set(nik, missing);
+      followUpByNik.set(nik, followUp);
+      onProgressByNik.set(nik, onProgress);
+    }
     return employees.map((employee) => {
       const nik = employee.nik.trim();
       const kpis = personal.get(nik) ?? departmentKpis;
-      return { nik, ...this.progressOf(kpis, nik, done) };
+      return {
+        nik,
+        ...this.progressOf(kpis, nik, done),
+        missingRealisasi: missingByNik.get(nik) ?? 0,
+        followUp: followUpByNik.get(nik) ?? 0,
+        onProgress: onProgressByNik.get(nik) ?? 0,
+      };
     });
+  }
+
+  /**
+   * Badge murah: 1 agregat / dept (tanpa fan-out sheet per NIK).
+   * Return [{ departmentId, missingRealisasi }].
+   */
+  async missingRealisasiByDepartments(departmentIds: string[], month: string) {
+    this.assertMonth(month);
+    const ids = [...new Set(departmentIds.map((id) => id.trim()).filter((id) => /^\d+$/.test(id)))];
+    if (!ids.length) return [] as { departmentId: string; missingRealisasi: number }[];
+
+    const rows = await Promise.all(
+      ids.map(async (departmentId) => {
+        const employees = await this.dailyTask.employees(departmentId);
+        const niks = employees.map((e) => e.nik.trim()).filter((nik) => nik.length === 8);
+        if (!niks.length) return { departmentId, missingRealisasi: 0 };
+
+        const [departmentKpis, personal] = await Promise.all([
+          this.loadKpis(departmentId, null, month),
+          this.personalKpis(niks, month),
+        ]);
+        const targetIds = [
+          ...departmentKpis,
+          ...[...personal.values()].flat(),
+        ].flatMap((kpi) => kpi.targets.map((target) => target.id));
+        if (!targetIds.length) return { departmentId, missingRealisasi: 0 };
+
+        const doneEntries = await this.prisma.dT_KPI_ENTRY.findMany({
+          where: {
+            month,
+            nik: { in: niks },
+            targetId: { in: targetIds },
+            workStatus: 'done',
+          },
+          select: { realisasi: true },
+        });
+        const missing = doneEntries.filter((entry) => !entry.realisasi?.trim()).length;
+        return { departmentId, missingRealisasi: missing };
+      }),
+    );
+    return rows;
   }
 
   async createKpi(actorNik: string, departmentId: string, employeeNik: string, month: string, input: KpiInput) {
@@ -366,6 +447,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (this.workStatusOf(current?.workStatus) === 'todo') {
       throw new BadRequestException('Realisasi belum bisa diisi selama status Belum dikerjakan');
     }
+    const title = await this.kpiTitle(targetId);
+    const targetText = await this.targetText(targetId);
     const saved = await this.prisma.$transaction(async (tx) => {
       const before = await tx.dT_KPI_ENTRY.findUnique({
         where: { targetId_nik_month: { targetId, nik, month } },
@@ -383,13 +466,12 @@ export class DailyTaskKpiService implements OnModuleInit {
         entityType: 'entry',
         entityId: row.id,
         action: 'submit',
-        summary: `Isi realisasi ${value}`,
+        summary: `Isi realisasi "${title}": ${value}`,
         before,
         after: row,
       });
       return row;
     });
-    const targetText = await this.targetText(targetId);
     const headName = await this.displayName(actorNik);
     void this.notifyUsers(
       [nik],
@@ -430,6 +512,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (this.isPastDue(this.targetDue(month, target)) && !reopened) {
       throw new BadRequestException('Due date target sudah lewat');
     }
+    const title = await this.kpiTitle(targetId);
+    const targetText = await this.targetText(targetId);
     const saved = await this.prisma.$transaction(async (tx) => {
       const before = await tx.dT_KPI_ENTRY.findUnique({
         where: { targetId_nik_month: { targetId, nik, month } },
@@ -451,14 +535,13 @@ export class DailyTaskKpiService implements OnModuleInit {
         entityType: 'entry',
         entityId: row.id,
         action: 'status',
-        summary: `Status menjadi ${WORK_STATUS[nextStatus]}`,
+        summary: `Status "${title}" menjadi ${WORK_STATUS[nextStatus]}`,
         before,
         after: row,
       });
       return { row, changed: true };
     });
     if (saved.changed) {
-      const targetText = await this.targetText(targetId);
       const name = await this.displayName(nik);
       const heads = await this.headsOf(departmentId);
       void this.notifyUsers(
@@ -504,6 +587,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (current?.workStatus !== 'doing') {
       throw new BadRequestException('Ubah status menjadi Sedang dikerjakan sebelum submit');
     }
+    const targetLabel = await this.kpiTitle(targetId);
+    const notifyLabel = await this.targetText(targetId);
     const uploaded: { url: string; filename: string; mimeType: string; bytes: number }[] = [];
     for (const file of files) {
       if (!file?.buffer?.length) continue;
@@ -549,20 +634,21 @@ export class DailyTaskKpiService implements OnModuleInit {
         entityType: 'file',
         entityId: entry.id,
         action: 'upload',
-        summary: trimmed ? `Submit task: ${trimmed}` : `Unggah ${uploaded.length} file`,
+        summary: trimmed
+          ? `Selesai "${targetLabel}": ${trimmed}`
+          : `Selesai "${targetLabel}" · unggah ${uploaded.length} file`,
         before,
         after,
       });
       return after;
     });
-    const targetText = await this.targetText(targetId);
     const name = await this.displayName(nik);
     const heads = await this.headsOf(departmentId);
     void this.notifyUsers(
       heads.map((head) => head.nik),
       nik,
       'Status KPI',
-      `${name} menyelesaikan target "${targetText}"`,
+      `${name} menyelesaikan target "${notifyLabel}"`,
       this.sheetPath(departmentId, nik),
       'kpi.status',
       heads,
@@ -595,6 +681,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (entry?.workStatus !== 'done') {
       throw new BadRequestException('File tambahan hanya bisa ditambah setelah target selesai');
     }
+    const extraLabel = await this.kpiTitle(targetId);
+    const notifyLabel = await this.targetText(targetId);
     const uploaded = await this.storeUploads(nik, month, files);
     const saved = await this.prisma.$transaction(async (tx) => {
       await tx.dT_KPI_ENTRY_FILE.createMany({
@@ -612,19 +700,18 @@ export class DailyTaskKpiService implements OnModuleInit {
         entityType: 'file',
         entityId: entry.id,
         action: 'extra',
-        summary: `Tambah ${uploaded.length} file tambahan`,
+        summary: `Tambah ${uploaded.length} file tambahan pada "${extraLabel}"`,
         after,
       });
       return after;
     });
-    const targetText = await this.targetText(targetId);
     const name = await this.displayName(nik);
     const heads = await this.headsOf(departmentId);
     void this.notifyUsers(
       heads.map((head) => head.nik),
       nik,
       'File tambahan KPI',
-      `${name} menambah file tambahan pada "${targetText}"`,
+      `${name} menambah file tambahan pada "${notifyLabel}"`,
       this.sheetPath(departmentId, nik),
       'kpi.status',
       heads,
@@ -724,15 +811,113 @@ export class DailyTaskKpiService implements OnModuleInit {
       orderBy: { createdAt: 'desc' },
       take: 100,
     });
-    return rows.map((row) => ({
-      id: row.id,
-      actorNik: row.actorNik.trim(),
-      subjectNik: row.subjectNik?.trim() ?? null,
-      action: row.action,
-      entityType: row.entityType,
-      summary: row.summary,
-      createdAt: row.createdAt.toISOString(),
-    }));
+    const entryIds = [
+      ...new Set(
+        rows
+          .filter((row) => row.entityType === 'entry' || row.entityType === 'file')
+          .map((row) => row.entityId.trim())
+          .filter(Boolean),
+      ),
+    ];
+    const entries = entryIds.length
+      ? await this.prisma.dT_KPI_ENTRY.findMany({
+          where: { id: { in: entryIds } },
+          select: {
+            id: true,
+            targetId: true,
+            target: {
+              select: {
+                text: true,
+                kpiId: true,
+                kpi: { select: { title: true } },
+              },
+            },
+          },
+        })
+      : [];
+    const entryById = new Map(
+      entries.map((entry) => [entry.id.trim().toLowerCase(), entry]),
+    );
+
+    const targetIdsFromJson = new Set<string>();
+    for (const row of rows) {
+      const key = row.entityId.trim().toLowerCase();
+      if (entryById.has(key)) continue;
+      for (const raw of [row.afterJson, row.beforeJson]) {
+        const tid = this.targetIdFromLogJson(raw);
+        if (tid) targetIdsFromJson.add(tid);
+      }
+    }
+    const orphanTargets = targetIdsFromJson.size
+      ? await this.prisma.dT_KPI_TARGET.findMany({
+          where: { id: { in: [...targetIdsFromJson] } },
+          select: {
+            id: true,
+            text: true,
+            kpiId: true,
+            kpi: { select: { title: true } },
+          },
+        })
+      : [];
+    const targetById = new Map(
+      orphanTargets.map((t) => [t.id.trim().toLowerCase(), t]),
+    );
+
+    const clip = (text: string) =>
+      text.length > 80 ? `${text.slice(0, 77)}...` : text;
+
+    return rows.map((row) => {
+      const entry = entryById.get(row.entityId.trim().toLowerCase());
+      let targetId = entry?.targetId?.trim() ?? null;
+      let kpiId = entry?.target?.kpiId ?? null;
+      let title = entry?.target?.kpi?.title?.trim() || null;
+
+      if (!title) {
+        const fromJson =
+          this.targetIdFromLogJson(row.afterJson) ||
+          this.targetIdFromLogJson(row.beforeJson);
+        if (fromJson) {
+          const target = targetById.get(fromJson.toLowerCase());
+          targetId = target?.id ?? fromJson;
+          kpiId = target?.kpiId ?? null;
+          title = target?.kpi?.title?.trim() || null;
+        }
+      }
+
+      const kpiTitle = title ? clip(title) : null;
+      let summary = row.summary;
+      // log lama status tanpa judul KPI → sisipkan title
+      if (kpiTitle && row.action === 'status' && !summary.includes('"')) {
+        summary = summary.replace(
+          /^Status menjadi (.+)$/i,
+          `Status "${kpiTitle}" menjadi $1`,
+        );
+      }
+      return {
+        id: row.id,
+        actorNik: row.actorNik.trim(),
+        subjectNik: row.subjectNik?.trim() ?? null,
+        action: row.action,
+        entityType: row.entityType,
+        entityId: row.entityId,
+        targetId,
+        kpiId,
+        kpiTitle,
+        targetText: kpiTitle,
+        summary,
+        createdAt: row.createdAt.toISOString(),
+      };
+    });
+  }
+
+  private targetIdFromLogJson(raw: string | null | undefined): string | null {
+    if (!raw?.trim()) return null;
+    try {
+      const parsed = JSON.parse(raw) as { targetId?: unknown };
+      return typeof parsed?.targetId === 'string' ? parsed.targetId.trim() : null;
+    } catch {
+      return null;
+    }
   }
 
   private async ensureSeed() {
@@ -1066,6 +1251,16 @@ export class DailyTaskKpiService implements OnModuleInit {
       select: { text: true },
     });
     const text = target?.text?.trim() || 'target';
+    return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+  }
+
+  /** Judul KPI untuk history log (bukan point/target text). */
+  private async kpiTitle(targetId: string) {
+    const target = await this.prisma.dT_KPI_TARGET.findUnique({
+      where: { id: targetId },
+      select: { kpi: { select: { title: true } }, text: true },
+    });
+    const text = target?.kpi?.title?.trim() || target?.text?.trim() || 'KPI';
     return text.length > 80 ? `${text.slice(0, 77)}...` : text;
   }
 
