@@ -805,6 +805,7 @@ model DT_KPI_LOG {
   month        String?  @db.Char(7)
   entityType   String   @db.VarChar(20)
   entityId     String   @db.VarChar(40)
+  kpiId        String?  @db.UniqueIdentifier
   action       String   @db.VarChar(20)
   summary      String   @db.NVarChar(400)
   beforeJson   String?  @db.NVarChar(Max)
@@ -813,5 +814,6 @@ model DT_KPI_LOG {
 
   @@index([departmentId, month])
   @@index([subjectNik, month])
+  @@index([kpiId, month])
   @@index([createdAt])
 }

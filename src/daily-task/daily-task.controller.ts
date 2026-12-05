@@ -155,9 +155,14 @@ export class DailyTaskController {
   }
 
   @Get('departments/:id/logs')
-  async logs(@Param('id') id: string, @Query('nik') nik: string | undefined, @Query('month') month: string) {
+  async logs(
+    @Param('id') id: string,
+    @Query('nik') nik: string | undefined,
+    @Query('month') month: string,
+    @Query('kpiId') kpiId: string | undefined,
+  ) {
     try {
-      const data = await this.kpiService.logs(id, nik, month);
+      const data = await this.kpiService.logs(id, nik, month, kpiId);
       return new CommonResponse('Daily task logs', HttpStatus.OK, data);
     } catch (error) {
       return handleException(error);

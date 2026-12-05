@@ -354,6 +354,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         month: period,
         entityType: 'kpi',
         entityId: row.id,
+        kpiId: row.id,
         action: 'create',
         summary: `Tambah KPI ${row.title}`,
         after: row,
@@ -413,6 +414,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         month: period,
         entityType: 'kpi',
         entityId: kpiId,
+        kpiId,
         action: 'update',
         summary: `Ubah KPI ${input.title.trim()}`,
         before: existing,
@@ -439,7 +441,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (!(await this.isHeadOf(actorNik, departmentId))) {
       throw new ForbiddenException('Hanya HEAD departemen ini yang bisa mengisi realisasi');
     }
-    await this.assertTarget(targetId);
+    const target = await this.assertTarget(targetId);
     const current = await this.prisma.dT_KPI_ENTRY.findUnique({
       where: { targetId_nik_month: { targetId, nik, month } },
       select: { workStatus: true },
@@ -465,6 +467,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         month,
         entityType: 'entry',
         entityId: row.id,
+        kpiId: target.kpiId,
         action: 'submit',
         summary: `Isi realisasi "${title}": ${value}`,
         before,
@@ -534,6 +537,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         month,
         entityType: 'entry',
         entityId: row.id,
+        kpiId: target.kpiId,
         action: 'status',
         summary: `Status "${title}" menjadi ${WORK_STATUS[nextStatus]}`,
         before,
@@ -633,6 +637,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         month,
         entityType: 'file',
         entityId: entry.id,
+        kpiId: target.kpiId,
         action: 'upload',
         summary: trimmed
           ? `Selesai "${targetLabel}": ${trimmed}`
@@ -674,7 +679,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa menambah file');
     }
     if (!files.length) throw new BadRequestException('Lampirkan file tambahan');
-    await this.assertTarget(targetId);
+    const target = await this.assertTarget(targetId);
     const entry = await this.prisma.dT_KPI_ENTRY.findUnique({
       where: { targetId_nik_month: { targetId, nik, month } },
     });
@@ -699,6 +704,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         month,
         entityType: 'file',
         entityId: entry.id,
+        kpiId: target.kpiId,
         action: 'extra',
         summary: `Tambah ${uploaded.length} file tambahan pada "${extraLabel}"`,
         after,
@@ -800,12 +806,15 @@ export class DailyTaskKpiService implements OnModuleInit {
     return this.presentReopen(saved);
   }
 
-  async logs(departmentId: string, nik: string | undefined, month: string) {
+  async logs(departmentId: string, nik: string | undefined, month: string, kpiId: string | undefined) {
     this.assertMonth(month);
+    const kpi = kpiId?.trim();
+    if (kpi && !/^[0-9a-f-]{36}$/i.test(kpi)) throw new BadRequestException('KPI tidak valid');
     const rows = await this.prisma.dT_KPI_LOG.findMany({
       where: {
         departmentId,
         month,
+        ...(kpi ? { kpiId: kpi } : {}),
         ...(nik?.trim() ? { subjectNik: this.assertNik(nik) } : {}),
       },
       orderBy: { createdAt: 'desc' },
@@ -1343,6 +1352,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       month?: string | null;
       entityType: string;
       entityId: string;
+      kpiId?: string | null;
       action: string;
       summary: string;
       before?: unknown;
@@ -1357,6 +1367,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         month: input.month ?? null,
         entityType: input.entityType,
         entityId: input.entityId.slice(0, 40),
+        kpiId: input.kpiId ?? null,
         action: input.action,
         summary: input.summary.slice(0, 400),
         beforeJson: input.before == null ? null : JSON.stringify(input.before),
