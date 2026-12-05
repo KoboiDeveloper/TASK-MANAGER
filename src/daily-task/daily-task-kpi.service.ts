@@ -444,13 +444,14 @@ export class DailyTaskKpiService implements OnModuleInit {
     const target = await this.assertTarget(targetId);
     const current = await this.prisma.dT_KPI_ENTRY.findUnique({
       where: { targetId_nik_month: { targetId, nik, month } },
-      select: { workStatus: true },
+      select: { workStatus: true, realisasi: true },
     });
     if (this.workStatusOf(current?.workStatus) === 'todo') {
       throw new BadRequestException('Realisasi belum bisa diisi selama status Belum dikerjakan');
     }
-    const title = await this.kpiTitle(targetId);
-    const targetText = await this.targetText(targetId);
+    const pointLabel = await this.pointLabel(targetId);
+    const previous = current?.realisasi?.trim() || null;
+    const changing = Boolean(previous && previous !== value);
     const saved = await this.prisma.$transaction(async (tx) => {
       const before = await tx.dT_KPI_ENTRY.findUnique({
         where: { targetId_nik_month: { targetId, nik, month } },
@@ -469,7 +470,9 @@ export class DailyTaskKpiService implements OnModuleInit {
         entityId: row.id,
         kpiId: target.kpiId,
         action: 'submit',
-        summary: `Isi realisasi "${title}": ${value}`,
+        summary: changing
+          ? `Ubah realisasi "${pointLabel}": ${previous} → ${value}`
+          : `Isi realisasi "${pointLabel}": ${value}`,
         before,
         after: row,
       });
@@ -480,7 +483,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       [nik],
       actorNik,
       'Realisasi KPI',
-      `${headName} mengisi realisasi "${targetText}": ${value}`,
+      `${headName} ${changing ? 'mengubah' : 'mengisi'} realisasi "${pointLabel}": ${value}`,
       this.sheetPath(departmentId, nik),
       'kpi.realisasi',
     );
@@ -875,6 +878,25 @@ export class DailyTaskKpiService implements OnModuleInit {
     const clip = (text: string) =>
       text.length > 80 ? `${text.slice(0, 77)}...` : text;
 
+    const actorNiks = [
+      ...new Set(rows.map((row) => row.actorNik.trim()).filter(Boolean)),
+    ];
+    const actors = actorNiks.length
+      ? await this.prisma.dT_USER.findMany({
+          where: { nik: { in: actorNiks } },
+          select: { nik: true, nama: true, photo: true },
+        })
+      : [];
+    const actorByNik = new Map(
+      actors.map((actor) => [
+        actor.nik.trim(),
+        {
+          name: actor.nama?.trim() || actor.nik.trim(),
+          photo: actor.photo?.trim() || null,
+        },
+      ]),
+    );
+
     return rows.map((row) => {
       const entry = entryById.get(row.entityId.trim().toLowerCase());
       let targetId = entry?.targetId?.trim() ?? null;
@@ -902,9 +924,12 @@ export class DailyTaskKpiService implements OnModuleInit {
           `Status "${kpiTitle}" menjadi $1`,
         );
       }
+      const actor = actorByNik.get(row.actorNik.trim());
       return {
         id: row.id,
         actorNik: row.actorNik.trim(),
+        actorName: actor?.name ?? row.actorNik.trim(),
+        actorPhoto: actor?.photo ?? null,
         subjectNik: row.subjectNik?.trim() ?? null,
         action: row.action,
         entityType: row.entityType,
@@ -1233,6 +1258,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     done: Set<string>,
   ) {
     let pending = 0;
+    let completed = 0;
+    let targetTotal = 0;
     let earned = 0;
     let weight = 0;
     for (const kpi of kpis) {
@@ -1240,10 +1267,17 @@ export class DailyTaskKpiService implements OnModuleInit {
       const total = kpi.targets.length;
       if (total === 0) continue;
       const finished = kpi.targets.filter((target) => done.has(`${nik}|${target.id}`)).length;
+      targetTotal += total;
+      completed += finished;
       pending += total - finished;
       earned += (kpi.weight * finished) / total;
     }
-    return { pending, weightPercent: weight === 0 ? 0 : Math.round((earned / weight) * 100) };
+    return {
+      pending,
+      completed,
+      total: targetTotal,
+      weightPercent: weight === 0 ? 0 : Math.round((earned / weight) * 100),
+    };
   }
 
   private workStatusOf(value: string | null | undefined): WorkStatus {
@@ -1260,6 +1294,15 @@ export class DailyTaskKpiService implements OnModuleInit {
       select: { text: true },
     });
     const text = target?.text?.trim() || 'target';
+    return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+  }
+
+  private async pointLabel(targetId: string) {
+    const target = await this.prisma.dT_KPI_TARGET.findUnique({
+      where: { id: targetId },
+      select: { pointText: true, text: true },
+    });
+    const text = target?.pointText?.trim() || target?.text?.trim() || 'target';
     return text.length > 80 ? `${text.slice(0, 77)}...` : text;
   }
 
