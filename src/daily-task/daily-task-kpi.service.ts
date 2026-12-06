@@ -220,6 +220,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       entries: byTarget,
       reopens: Object.fromEntries([...latestReopen].map(([id, row]) => [id, this.presentReopen(row)])),
       canSubmitRealisasi: await this.isHeadOf(actorNik, departmentKey),
+      canDecideReopen: await this.mayDecideReopen(profile, departmentKey, employeeNik),
       canUploadFiles: actorNik.trim() === employeeNik,
       canEditKpi: this.mayEditKpi(profile, departmentKey),
       view:
@@ -808,24 +809,27 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (decision !== 'approved' && decision !== 'rejected') {
       throw new BadRequestException('Keputusan harus setujui atau tolak');
     }
-    if (!(await this.isHeadOf(actorNik, departmentId))) {
-      throw new ForbiddenException('Hanya HEAD departemen ini yang bisa memutuskan permohonan');
-    }
     const row = await this.prisma.dT_KPI_REOPEN.findUnique({ where: { id: reopenId } });
     if (!row) throw new NotFoundException('Permohonan tidak ditemukan');
     if (row.status !== 'pending') throw new BadRequestException('Permohonan ini sudah diputuskan');
+    const profile = await this.profile(actorNik);
+    if (!(await this.mayDecideReopen(profile, departmentId, row.nik))) {
+      throw new ForbiddenException(
+        'Hanya HEAD atau manager atasan yang bisa memutuskan permohonan',
+      );
+    }
     const saved = await this.prisma.dT_KPI_REOPEN.update({
       where: { id: reopenId },
       data: { status: decision, decidedAt: new Date(), decidedBy: this.assertNik(actorNik) },
     });
     const targetText = await this.targetText(row.targetId);
-    const headName = await this.displayName(actorNik);
+    const actorName = await this.displayName(actorNik);
     const verb = decision === 'approved' ? 'menyetujui' : 'menolak';
     void this.notifyUsers(
       [row.nik.trim()],
       actorNik,
       'Pembukaan upload KPI',
-      `${headName} ${verb} pembukaan upload "${targetText}"`,
+      `${actorName} ${verb} pembukaan upload "${targetText}"`,
       this.sheetPath(departmentId, row.nik),
       'kpi.realisasi',
     );
@@ -1332,6 +1336,31 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (user?.roleId !== 'HEAD') return false;
     const department = await this.departmentOf(actorNik);
     return department === departmentId;
+  }
+
+  /** HEAD dept, atau manager/SM atas bawahan (pangkat lebih rendah). */
+  private async mayDecideReopen(
+    profile: {
+      nik: string
+      roleId: string
+      kpiAdmin: boolean
+      departmentIds: string[]
+      position: string
+      isTeamLead: boolean
+      teamMode: 'department' | 'subordinates' | 'none'
+    },
+    departmentId: string,
+    subjectNik: string,
+  ) {
+    const dept = departmentId.trim();
+    const subject = subjectNik.trim();
+    if (!dept || !subject) return false;
+    if (await this.isHeadOf(profile.nik, dept)) return true;
+    if (profile.roleId === 'SUPER' || profile.roleId === 'ADMIN') return true;
+    if (profile.kpiAdmin && profile.departmentIds.includes(dept)) return true;
+    if (!profile.isTeamLead || profile.teamMode !== 'subordinates') return false;
+    if (!profile.departmentIds.includes(dept)) return false;
+    return this.isSubordinateOf(profile, subject);
   }
 
   private async departmentOf(nik: string) {
