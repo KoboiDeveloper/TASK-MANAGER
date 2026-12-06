@@ -95,6 +95,11 @@ export class DailyTaskKpiService implements OnModuleInit {
       kpiAdmin: profile.kpiAdmin,
       departmentId: profile.departmentId,
       departmentIds: profile.departmentIds,
+      position: profile.position,
+      /** HEAD/SUPER/ADMIN/kpiAdmin atau manager HRIS / SM → bisa lihat Tindak lanjut. */
+      canSeeTeam: profile.canSeeTeam,
+      /** department = seluruh anggota dept; subordinates = staf di bawah pangkatnya saja. */
+      teamMode: profile.teamMode,
     };
   }
 
@@ -162,9 +167,21 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (!seesAll && !profile.departmentIds.includes(departmentKey)) {
       throw new ForbiddenException('KPI departemen ini tidak bisa dilihat');
     }
-    const ownSheet = profile.roleId === 'STAFF' && departmentKey === profile.departmentId;
-    if (ownSheet && employeeNik !== profile.nik) {
-      throw new ForbiddenException('Karyawan hanya bisa melihat KPI sendiri');
+    if (employeeNik !== profile.nik) {
+      const wideRole =
+        profile.roleId === 'HEAD' ||
+        profile.roleId === 'SUPER' ||
+        profile.roleId === 'ADMIN' ||
+        profile.kpiAdmin;
+      if (!wideRole && !profile.isTeamLead) {
+        throw new ForbiddenException('Karyawan hanya bisa melihat KPI sendiri');
+      }
+      if (profile.teamMode === 'subordinates') {
+        const ok = await this.isSubordinateOf(profile, employeeNik);
+        if (!ok) {
+          throw new ForbiddenException('Hanya bisa melihat KPI staf bawahan');
+        }
+      }
     }
     await this.ensureSeed();
     const owned = await this.ownsTemplate(employeeNik);
@@ -205,7 +222,13 @@ export class DailyTaskKpiService implements OnModuleInit {
       canSubmitRealisasi: await this.isHeadOf(actorNik, departmentKey),
       canUploadFiles: actorNik.trim() === employeeNik,
       canEditKpi: this.mayEditKpi(profile, departmentKey),
-      view: ownSheet ? 'staff' : 'full',
+      view:
+        profile.roleId === 'STAFF' &&
+        !profile.isTeamLead &&
+        departmentKey === profile.departmentId &&
+        employeeNik === profile.nik
+          ? 'staff'
+          : 'full',
     };
   }
 
@@ -1171,23 +1194,98 @@ export class DailyTaskKpiService implements OnModuleInit {
     return date < today;
   }
 
+  private pangkatRank(position: string | null | undefined) {
+    const p = (position ?? '').trim().toUpperCase();
+    if (p === 'DIREKTUR') return 0;
+    if (p === 'MANAGER SENIOR') return 1;
+    if (p === 'MANAGER') return 2;
+    if (p.startsWith('MANAGER ASS')) return 3;
+    if (p === 'SUPERVISOR') return 4;
+    if (p === 'STAFF') return 5;
+    return 6;
+  }
+
+  private isManagerPangkat(position: string | null | undefined) {
+    const p = (position ?? '').trim().toUpperCase();
+    return (
+      p === 'DIREKTUR' ||
+      p === 'MANAGER SENIOR' ||
+      p === 'MANAGER' ||
+      p.startsWith('MANAGER ASS')
+    );
+  }
+
   private async profile(actorNik: string) {
     const nik = this.assertNik(actorNik);
     const user = await this.prisma.dT_USER.findUnique({
       where: { nik },
       select: { roleId: true, kpiAdmin: true },
     });
-    const departmentId = await this.departmentOf(nik);
-    const extraIds = await this.extraDepartmentsOf(nik);
+    const [departmentId, extraIds, position, smLead] = await Promise.all([
+      this.departmentOf(nik),
+      this.extraDepartmentsOf(nik),
+      this.positionOf(nik),
+      this.isSmLead(nik),
+    ]);
     const departmentIds = [...new Set([departmentId, ...extraIds].filter((id): id is string => Boolean(id)))];
     const roleId = user?.roleId ?? 'STAFF';
+    const kpiAdmin = roleId === 'HEAD' && Boolean(user?.kpiAdmin);
+    const wideTeam =
+      roleId === 'HEAD' || roleId === 'SUPER' || roleId === 'ADMIN' || kpiAdmin;
+    const isTeamLead = wideTeam || this.isManagerPangkat(position) || smLead;
+    const teamMode: 'department' | 'subordinates' | 'none' = wideTeam
+      ? 'department'
+      : isTeamLead
+        ? 'subordinates'
+        : 'none';
     return {
       nik,
       roleId,
-      kpiAdmin: roleId === 'HEAD' && Boolean(user?.kpiAdmin),
+      kpiAdmin,
       departmentId,
       departmentIds,
+      position,
+      isTeamLead,
+      canSeeTeam: teamMode !== 'none',
+      teamMode,
     };
+  }
+
+  private async positionOf(nik: string) {
+    const rows = await this.prisma.$queryRaw<{ position: string | null }[]>`
+      SELECT TOP 1 ISNULL(LTRIM(RTRIM(pk.PangkatStr)), '') AS position
+      FROM hris.dbo.tblpegawai t1
+      INNER JOIN (
+        SELECT
+          tj.PegawaiIDLng,
+          tj.PangkatIDLng,
+          ROW_NUMBER() OVER (PARTITION BY tj.PegawaiIDLng ORDER BY tj.PegawaiJabatanIDLng DESC) AS rn
+        FROM hris.dbo.tblpegawaijabatan tj
+      ) l ON l.PegawaiIDLng = t1.PegawaiIDLng AND l.rn = 1
+      LEFT JOIN hris.dbo.tblpangkat pk ON pk.PangkatIDLng = l.PangkatIDLng
+      WHERE LTRIM(RTRIM(t1.NomorIndukStr)) COLLATE DATABASE_DEFAULT = ${nik.trim()}
+    `;
+    return rows[0]?.position?.trim() || '';
+  }
+
+  private async isSmLead(nik: string) {
+    const rows = await this.prisma.$queryRaw<{ ok: number }[]>`
+      SELECT TOP 1 1 AS ok
+      FROM hris.dbo.SM_DEPT_LIST l
+      WHERE l.STATUS = 1
+        AND l.NIK IS NOT NULL
+        AND LTRIM(RTRIM(l.NIK)) COLLATE DATABASE_DEFAULT = ${nik.trim()}
+    `;
+    return rows.length > 0;
+  }
+
+  private async isSubordinateOf(
+    profile: { nik: string; position: string },
+    employeeNik: string,
+  ) {
+    if (employeeNik === profile.nik) return false;
+    const theirPosition = await this.positionOf(employeeNik);
+    return this.pangkatRank(theirPosition) > this.pangkatRank(profile.position);
   }
 
   private async extraDepartmentsOf(nik: string) {

@@ -32,6 +32,12 @@ function extractStatus(error: unknown): number {
   return HttpStatus.INTERNAL_SERVER_ERROR;
 }
 
-export function handleException(error: unknown) {
-  return new CommonResponse(extractMessage(error), extractStatus(error), null);
+/** Throw so HTTP status matches body statusCode (avoid HTTP 200 + statusCode 401). */
+export function handleException(error: unknown): never {
+  const status = extractStatus(error);
+  const message = extractMessage(error);
+  throw new HttpException(
+    { message, statusCode: status, data: null },
+    status,
+  );
 }
