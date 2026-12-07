@@ -40,6 +40,7 @@ const statements = [
      id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
      kpiId UNIQUEIDENTIFIER NOT NULL,
      text NVARCHAR(1000) NOT NULL,
+     startDate DATETIME2 NULL,
      dueDate DATETIME2 NULL,
      dueDay INT NULL,
      dueMonth INT NULL,
@@ -102,6 +103,8 @@ const statements = [
    CREATE INDEX DT_KPI_LOG_subject_month_idx ON dbo.DT_KPI_LOG (subjectNik, month)`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'DT_KPI_LOG_createdAt_idx' AND object_id = OBJECT_ID(N'dbo.DT_KPI_LOG'))
    CREATE INDEX DT_KPI_LOG_createdAt_idx ON dbo.DT_KPI_LOG (createdAt)`,
+  `IF COL_LENGTH('dbo.DT_KPI_TARGET', 'startDate') IS NULL
+   ALTER TABLE dbo.DT_KPI_TARGET ADD startDate DATETIME2 NULL`,
 ];
 
 async function main() {

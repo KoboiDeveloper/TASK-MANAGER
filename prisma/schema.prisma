@@ -727,6 +727,7 @@ model DT_KPI_TARGET {
   id          String         @id @default(uuid()) @db.UniqueIdentifier
   kpiId       String         @db.UniqueIdentifier
   text        String         @db.NVarChar(1000)
+  startDate   DateTime?
   dueDate     DateTime?
   dueDay      Int?
   dueMonth    Int?

@@ -219,7 +219,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       kpis,
       entries: byTarget,
       reopens: Object.fromEntries([...latestReopen].map(([id, row]) => [id, this.presentReopen(row)])),
-      canSubmitRealisasi: await this.isHeadOf(actorNik, departmentKey),
+      canSubmitRealisasi: await this.mayDecideReopen(profile, departmentKey, employeeNik),
       canDecideReopen: await this.mayDecideReopen(profile, departmentKey, employeeNik),
       canUploadFiles: actorNik.trim() === employeeNik,
       canEditKpi: this.mayEditKpi(profile, departmentKey),
@@ -462,8 +462,9 @@ export class DailyTaskKpiService implements OnModuleInit {
     const nik = this.assertNik(employeeNik);
     const value = realisasi?.trim();
     if (!value) throw new BadRequestException('Realisasi wajib diisi');
-    if (!(await this.isHeadOf(actorNik, departmentId))) {
-      throw new ForbiddenException('Hanya HEAD departemen ini yang bisa mengisi realisasi');
+    const actor = await this.profile(actorNik);
+    if (!(await this.mayDecideReopen(actor, departmentId, nik))) {
+      throw new ForbiddenException('Hanya HEAD atau manager atasan yang bisa mengisi realisasi');
     }
     const target = await this.assertTarget(targetId);
     const current = await this.prisma.dT_KPI_ENTRY.findUnique({
@@ -1041,6 +1042,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       targets: Array<{
         id: string;
         text: string;
+        startDate?: Date | null;
         dueDate: Date | null;
         dueDay: number | null;
         dueMonth: number | null;
@@ -1068,6 +1070,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         .map((target) => ({
           id: target.id,
           text: target.text,
+          startDate: target.startDate ? this.formatDate(target.startDate) : null,
           dueDate: this.targetDue(month, target),
           methodId: target.methodId,
           targetValue: target.targetValue == null ? null : Number(target.targetValue),
