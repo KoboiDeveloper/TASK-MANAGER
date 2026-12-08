@@ -728,6 +728,8 @@ model DT_KPI_TARGET {
   kpiId       String         @db.UniqueIdentifier
   text        String         @db.NVarChar(1000)
   startDate   DateTime?
+  startDay    Int?
+  startShift  Int?
   dueDate     DateTime?
   dueDay      Int?
   dueMonth    Int?

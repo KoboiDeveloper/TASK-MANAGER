@@ -1043,6 +1043,8 @@ export class DailyTaskKpiService implements OnModuleInit {
         id: string;
         text: string;
         startDate?: Date | null;
+        startDay?: number | null;
+        startShift?: number | null;
         dueDate: Date | null;
         dueDay: number | null;
         dueMonth: number | null;
@@ -1070,7 +1072,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         .map((target) => ({
           id: target.id,
           text: target.text,
-          startDate: target.startDate ? this.formatDate(target.startDate) : null,
+          startDate: this.targetStart(month, target),
           dueDate: this.targetDue(month, target),
           methodId: target.methodId,
           targetValue: target.targetValue == null ? null : Number(target.targetValue),
@@ -1549,6 +1551,25 @@ export class DailyTaskKpiService implements OnModuleInit {
     });
   }
 
+  private targetStart(
+    month: string,
+    target: {
+      startDay?: number | null;
+      startShift?: number | null;
+      startDate?: Date | null;
+    },
+  ) {
+    return this.dueLabel(
+      month,
+      target.startDay ?? null,
+      null,
+      target.startDate ?? null,
+      target.startShift ?? null,
+      null,
+      false,
+    );
+  }
+
   private targetDue(
     month: string,
     target: {
@@ -1566,6 +1587,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       target.dueDate,
       target.dueShift ?? null,
       target.dueWorkday ?? null,
+      true,
     );
   }
 
@@ -1576,6 +1598,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     dueDate: Date | null,
     dueShift: number | null = null,
     dueWorkday: number | null = null,
+    skipWeekend = true,
   ) {
     if (!month) return dueDate ? this.formatDate(dueDate) : null;
     const [yearText, monthText] = month.split('-');
@@ -1585,14 +1608,15 @@ export class DailyTaskKpiService implements OnModuleInit {
       const end = new Date(year, monthIndex + 1 + (dueShift ?? 0), 0);
       return this.formatDate(this.workday(end, dueWorkday));
     }
-    if (dueShift === 1 && dueDay) {
-      const date = new Date(year, monthIndex + 1, dueDay);
-      while (date.getDay() === 0 || date.getDay() === 6) date.setDate(date.getDate() - 1);
-      return this.formatDate(date);
-    }
     if (dueDay) {
-      const date = new Date(year, (dueMonth ?? Number(monthText)) - 1, dueDay);
-      while (date.getDay() === 0 || date.getDay() === 6) date.setDate(date.getDate() - 1);
+      const shift = dueShift ?? 0;
+      const baseMonth = dueMonth != null ? dueMonth - 1 : monthIndex + shift;
+      const lastDay = new Date(year, baseMonth + 1, 0).getDate();
+      const day = Math.min(dueDay, lastDay);
+      const date = new Date(year, baseMonth, day);
+      if (skipWeekend) {
+        while (date.getDay() === 0 || date.getDay() === 6) date.setDate(date.getDate() - 1);
+      }
       return this.formatDate(date);
     }
     return dueDate ? this.formatDate(dueDate) : null;

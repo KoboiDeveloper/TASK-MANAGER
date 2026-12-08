@@ -18,6 +18,8 @@ const METHODS: Record<string, string> = {
   'kpi bawahan': 'subordinate',
 };
 
+type RelativeDate = { day: number; shift: number };
+
 type TargetRow = {
   text: string;
   pointText: string;
@@ -25,8 +27,8 @@ type TargetRow = {
   pointWeight: number;
   methodId: string;
   targetValue: number | null;
-  startDate: Date;
-  dueDate: Date;
+  start: RelativeDate;
+  due: RelativeDate;
 };
 
 type KpiRow = {
@@ -86,12 +88,19 @@ function partsOf(value: unknown): { year: number; month: number; day: number } |
   return null;
 }
 
-function noon(year: number, month: number, day: number): Date {
-  return new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
-}
-
 function lastDay(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function relativeOf(
+  value: unknown,
+  period: { year: number; month: number },
+  fallbackDay: number,
+): RelativeDate {
+  const parts = partsOf(value);
+  if (!parts) return { day: fallbackDay, shift: 0 };
+  const shift = (parts.year - period.year) * 12 + (parts.month - period.month);
+  return { day: parts.day, shift };
 }
 
 function methodId(value: unknown, nik: string, target: string): string {
@@ -110,8 +119,7 @@ function periodOf(book: XLSX.WorkBook): { year: number; month: number } {
 }
 
 function parsePeople(rows: unknown[][], period: { year: number; month: number }): Person[] {
-  const monthStart = noon(period.year, period.month, 1);
-  const monthEnd = noon(period.year, period.month, lastDay(period.year, period.month));
+  const endDay = lastDay(period.year, period.month);
   const people: Person[] = [];
   let current: Person | null = null;
   let kpi: KpiRow | null = null;
@@ -156,8 +164,8 @@ function parsePeople(rows: unknown[][], period: { year: number; month: number })
       pointWeight: percentOf(row[7]) ?? 0,
       methodId: methodId(row[13], current.nik, targetText),
       targetValue: targetValue(row[14]),
-      startDate: partsOf(row[8]) ? noon(partsOf(row[8])!.year, partsOf(row[8])!.month, partsOf(row[8])!.day) : monthStart,
-      dueDate: partsOf(row[9]) ? noon(partsOf(row[9])!.year, partsOf(row[9])!.month, partsOf(row[9])!.day) : monthEnd,
+      start: relativeOf(row[8], period, 1),
+      due: relativeOf(row[9], period, endDay),
     });
   }
   return people.filter((person) => person.kpis.length > 0);
@@ -182,6 +190,14 @@ async function main() {
     await prisma.$executeRawUnsafe(`
       IF COL_LENGTH('dbo.DT_KPI_TARGET', 'startDate') IS NULL
       ALTER TABLE dbo.DT_KPI_TARGET ADD startDate DATETIME2 NULL
+    `);
+    await prisma.$executeRawUnsafe(`
+      IF COL_LENGTH('dbo.DT_KPI_TARGET', 'startDay') IS NULL
+      ALTER TABLE dbo.DT_KPI_TARGET ADD startDay INT NULL
+    `);
+    await prisma.$executeRawUnsafe(`
+      IF COL_LENGTH('dbo.DT_KPI_TARGET', 'startShift') IS NULL
+      ALTER TABLE dbo.DT_KPI_TARGET ADD startShift INT NULL
     `);
 
     const niks = people.map((person) => person.nik);
@@ -235,10 +251,13 @@ async function main() {
                   pointWeight: target.pointWeight,
                   methodId: target.methodId,
                   targetValue: target.targetValue,
-                  startDate: target.startDate,
-                  dueDate: target.dueDate,
-                  dueDay: null,
+                  startDate: null,
+                  startDay: target.start.day,
+                  startShift: target.start.shift,
+                  dueDate: null,
+                  dueDay: target.due.day,
                   dueMonth: null,
+                  dueShift: target.due.shift,
                   sortOrder: targetIndex,
                 })),
               },
@@ -250,10 +269,10 @@ async function main() {
       const missing = await tx.dT_KPI_TARGET.count({
         where: {
           kpi: { ownerNik: { in: niks } },
-          OR: [{ dueDate: null }, { startDate: null }],
+          OR: [{ dueDay: null }, { startDay: null }],
         },
       });
-      if (missing !== 0) throw new Error(`Masih ada ${missing} target tanpa tanggal`);
+      if (missing !== 0) throw new Error(`Masih ada ${missing} target tanpa tanggal relatif`);
 
       return {
         period: `${period.year}-${String(period.month).padStart(2, '0')}`,
