@@ -163,7 +163,13 @@ export class AuthService {
 
   async validateUser(data: LoginRequest, userAgent?: string): Promise<LoginResponse> {
     const user = await this.prisma.dT_USER.findUnique({ where: { nik: data.nik } });
-    if (!user || !(await comparePassword(data.password, user.password))) {
+    if (!user) {
+      throw new UnauthorizedException('Bad credentials');
+    }
+    if (!user.emailVerified) {
+      throw new UnauthorizedException('EMAIL_NOT_VERIFIED');
+    }
+    if (!(await comparePassword(data.password, user.password))) {
       throw new UnauthorizedException('Bad credentials');
     }
     if (!user.statusActive) throw new SuspendedUserException();
@@ -321,7 +327,9 @@ export class AuthService {
     });
 
     await sendCloudResetPasswordEmail(user.email, token, otp, user.nama, from);
-    return 'Kode reset password telah dikirim ke email Anda';
+    return from === 'first'
+      ? 'Kode verifikasi email telah dikirim ke email Anda'
+      : 'Kode reset password telah dikirim ke email Anda';
   }
 
   async verifyOtp(otp: string): Promise<{ nik: string; valid: boolean }> {
@@ -351,7 +359,7 @@ export class AuthService {
     await this.prisma.$transaction([
       this.prisma.dT_USER.update({
         where: { nik: row.nik },
-        data: { password, mustChangePassword: false },
+        data: { password, mustChangePassword: false, emailVerified: true },
       }),
       this.prisma.lOG_FORGOT_PASSWORD.update({
         where: { otp },

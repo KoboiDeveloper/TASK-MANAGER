@@ -98,21 +98,31 @@ export async function sendCloudResetPasswordEmail(
     process.env.CLOUD_FRONTEND_URL?.replace(/\/$/, '') || 'https://cloud.amscorp.id';
   const qs = new URLSearchParams({ verifylink: token });
   if (from === 'workspace') qs.set('from', 'workspace');
+  if (from === 'first') qs.set('first', '1');
   const resetUrl = `${base}/forgot-password?${qs.toString()}`;
+  const isFirst = from === 'first';
+  const heading = isFirst ? 'Cloud Storage — Verifikasi Email' : 'Cloud Storage — Reset Password';
+  const intro = isFirst
+    ? 'Aktivasi akun Cloud Storage Anda. Gunakan OTP di bawah atau klik tombol untuk verifikasi email dan membuat password:'
+    : 'Kami menerima permintaan reset password akun Cloud Storage Anda. Gunakan OTP di bawah atau klik tombol untuk melanjutkan:';
+  const cta = isFirst ? 'Verifikasi Email' : 'Reset Password';
+  const subject = isFirst
+    ? 'Verifikasi Email — Cloud Storage AMS'
+    : 'Reset Password — Cloud Storage AMS';
 
   const html = `
   <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;">
     <div style="background-color: #0ea5e9; padding: 20px; color: white;">
-      <h2 style="margin: 0;">Cloud Storage — Reset Password</h2>
+      <h2 style="margin: 0;">${heading}</h2>
     </div>
     <div style="padding: 20px;">
-      <p>Kami menerima permintaan reset password akun Cloud Storage Anda. Gunakan OTP di bawah atau klik tombol untuk melanjutkan:</p>
+      <p>${intro}</p>
       <div style="background-color: #f4f4f4; padding: 16px; text-align: center; font-size: 24px; font-weight: bold; letter-spacing: 2px; border-radius: 6px; margin: 16px 0;">
         ${otp}
       </div>
       <div style="text-align: center; margin: 24px 0;">
         <a href="${resetUrl}" style="background-color: #0ea5e9; color: white; padding: 12px 24px; text-decoration: none; border-radius: 4px; font-weight: bold;">
-          Reset Password
+          ${cta}
         </a>
       </div>
       <p>OTP dan link berlaku <strong>15 menit</strong>.</p>
@@ -125,7 +135,7 @@ export async function sendCloudResetPasswordEmail(
   await sendBrevoEmail({
     to,
     toName,
-    subject: 'Reset Password — Cloud Storage AMS',
+    subject,
     html,
     text: `OTP Cloud Storage: ${otp}. Atau buka: ${resetUrl}`,
     fromName:

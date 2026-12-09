@@ -79,13 +79,19 @@ export class AppService implements OnModuleInit {
       });
     }
 
-    await this.prismaService.dT_ROLE.deleteMany({
-      where: {
-        id: {
-          notIn: allRoles.map((r) => r.toString()),
+    try {
+      await this.prismaService.dT_ROLE.deleteMany({
+        where: {
+          id: {
+            notIn: allRoles.map((r) => r.toString()),
+          },
         },
-      },
-    });
+      });
+    } catch (e) {
+      this.logger.warn(
+        `Skip deleting unused roles (still referenced): ${e instanceof Error ? e.message : e}`,
+      );
+    }
 
     this.logger.log('✅ Roles are registered (or already exist)');
   }

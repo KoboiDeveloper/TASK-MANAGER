@@ -4,12 +4,15 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { CloudPrismaService } from '../prisma/prisma.service';
 import { RoleService } from '../role/role.service';
 import { DropboxStorageService } from '../storage/dropbox.storage.service';
 import { RegisterRequest } from './dto/request/registerRequest';
 import { encodePassword } from '../utils/bcrypt';
 import { ERole } from '../constant/ERole';
+
+const PROTECTED_CLOUD_ROLES = new Set<string>([ERole.SUPER, ERole.ADMIN]);
 
 const DEFAULT_QUOTA = BigInt(process.env.DEFAULT_QUOTA_BYTES || '5368709120');
 const PM_DB = process.env.PM_DATABASE || 'PROJECT_MANAGER';
@@ -24,7 +27,6 @@ export type EmpHRIS = {
 type PmUserRow = {
   nik: string;
   nama: string;
-  password: string;
   noTelp: string | null;
   email: string | null;
   roleId: string;
@@ -64,6 +66,8 @@ export class UserService {
         roleId: true,
         handleWeb: true,
         statusActive: true,
+        mustChangePassword: true,
+        emailVerified: true,
         photo: true,
         departement: true,
         quota: { select: { limitBytes: true, usedBytes: true } },
@@ -142,7 +146,6 @@ export class UserService {
       `SELECT
         RTRIM(nik) as nik,
         nama,
-        password,
         noTelp,
         email,
         roleId,
@@ -182,12 +185,14 @@ export class UserService {
             data: {
               nik,
               nama,
-              password: row.password,
+              password: encodePassword(randomUUID()),
               noTelp,
               email,
               roleId,
               handleWeb: row.handleWeb ?? true,
               statusActive: row.statusActive ?? true,
+              mustChangePassword: true,
+              emailVerified: false,
               photo,
               departement,
             },
@@ -198,14 +203,14 @@ export class UserService {
         });
         created += 1;
       } else {
+        const keepProtectedRole = PROTECTED_CLOUD_ROLES.has(existing.roleId);
         await this.prisma.dT_USER.update({
           where: { nik },
           data: {
             nama,
-            password: row.password,
             noTelp,
             email,
-            roleId,
+            roleId: keepProtectedRole ? existing.roleId : roleId,
             handleWeb: row.handleWeb ?? existing.handleWeb,
             statusActive: row.statusActive ?? existing.statusActive,
             photo: photo ?? existing.photo,
@@ -228,9 +233,7 @@ export class UserService {
     }
 
     const role = await this.roleService.getOrSave(data.roleId);
-    const password = encodePassword(
-      data.password || process.env.DEFAULT_PASSWORD || 'AdityaMandiri_2025',
-    );
+    const password = encodePassword(data.password?.trim() || randomUUID());
 
     const quotaLimit =
       data.limitBytes && BigInt(data.limitBytes) > BigInt(0)
@@ -248,6 +251,8 @@ export class UserService {
           roleId: role.id,
           statusActive: data.statusActive ?? true,
           handleWeb: data.handleWeb ?? true,
+          mustChangePassword: true,
+          emailVerified: false,
           departement: data.departement || null,
           photo: data.photo || null,
         },

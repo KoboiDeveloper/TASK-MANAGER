@@ -18,6 +18,7 @@ model DT_USER {
   handleWeb           Boolean @default(true)
   statusActive        Boolean @default(true)
   mustChangePassword  Boolean @default(false)
+  emailVerified       Boolean @default(false)
   photo               String? @db.VarChar(500)
   departement         String? @db.VarChar(50)
 

@@ -9,6 +9,6 @@ export class ForgotPasswordRequest {
   /** Propagated into email reset link so post-reset choice UI works */
   @IsOptional()
   @IsString()
-  @IsIn(['workspace'])
+  @IsIn(['workspace', 'first'])
   from?: string;
 }
