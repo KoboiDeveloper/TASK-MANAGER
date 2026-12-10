@@ -191,7 +191,10 @@ export class DailyTaskKpiService implements OnModuleInit {
       ? await Promise.all([
           this.prisma.dT_KPI_ENTRY.findMany({
             where: { nik: employeeNik, month, targetId: { in: targetIds } },
-            include: { files: { orderBy: { uploadedAt: 'asc' } } },
+            include: {
+              files: { orderBy: { uploadedAt: 'asc' } },
+              checks: { orderBy: { slotKey: 'asc' } },
+            },
           }),
           this.prisma.dT_KPI_REOPEN.findMany({
             where: { nik: employeeNik, month, targetId: { in: targetIds } },
@@ -212,6 +215,13 @@ export class DailyTaskKpiService implements OnModuleInit {
           note: entry.note,
           workStatus: this.workStatusOf(entry.workStatus),
           files: entry.files.map((file) => this.presentFile(file)),
+          checks: entry.checks.map((check) => ({
+            slotKey: check.slotKey,
+            checked: Boolean(check.checked),
+            note: check.note ?? null,
+            checkedAt: check.checkedAt?.toISOString() ?? null,
+            checkedBy: check.checkedBy?.trim() ?? null,
+          })),
         },
       ]),
     );
@@ -700,6 +710,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     employeeNik: string,
     month: string,
     files: Express.Multer.File[],
+    slotKey?: string,
   ) {
     this.assertMonth(month);
     const nik = this.assertNik(employeeNik);
@@ -708,22 +719,35 @@ export class DailyTaskKpiService implements OnModuleInit {
     }
     if (!files.length) throw new BadRequestException('Lampirkan file tambahan');
     const target = await this.assertTarget(targetId);
-    const entry = await this.prisma.dT_KPI_ENTRY.findUnique({
+    const periodic = target.cadence === 'daily' || target.cadence === 'weekly';
+    const cleanSlot = slotKey?.trim() ? slotKey.trim().slice(0, 20) : null;
+    let entry = await this.prisma.dT_KPI_ENTRY.findUnique({
       where: { targetId_nik_month: { targetId, nik, month } },
     });
-    if (entry?.workStatus !== 'done') {
+    if (!periodic && entry?.workStatus !== 'done') {
       throw new BadRequestException('File tambahan hanya bisa ditambah setelah target selesai');
     }
     const extraLabel = await this.kpiTitle(targetId);
     const notifyLabel = await this.targetText(targetId);
     const uploaded = await this.storeUploads(nik, month, files);
     const saved = await this.prisma.$transaction(async (tx) => {
+      if (!entry) {
+        entry = await tx.dT_KPI_ENTRY.create({
+          data: { targetId, nik, month, workStatus: 'doing' },
+        });
+      }
       await tx.dT_KPI_ENTRY_FILE.createMany({
-        data: uploaded.map((file) => ({ ...file, entryId: entry.id, uploadedBy: actorNik, kind: 'extra' })),
+        data: uploaded.map((file) => ({
+          ...file,
+          entryId: entry!.id,
+          uploadedBy: actorNik,
+          kind: cleanSlot ? 'task' : 'extra',
+          slotKey: cleanSlot,
+        })),
       });
       const after = await tx.dT_KPI_ENTRY.findUnique({
         where: { id: entry.id },
-        include: { files: true },
+        include: { files: { orderBy: { uploadedAt: 'asc' } } },
       });
       await this.writeLog(tx, {
         actorNik,
@@ -734,7 +758,9 @@ export class DailyTaskKpiService implements OnModuleInit {
         entityId: entry.id,
         kpiId: target.kpiId,
         action: 'extra',
-        summary: `Tambah ${uploaded.length} file tambahan pada "${extraLabel}"`,
+        summary: cleanSlot
+          ? `Unggah ${uploaded.length} dokumen (${cleanSlot}) pada "${extraLabel}"`
+          : `Tambah ${uploaded.length} file tambahan pada "${extraLabel}"`,
         after,
       });
       return after;
@@ -751,6 +777,102 @@ export class DailyTaskKpiService implements OnModuleInit {
       heads,
     );
     return { files: (saved?.files ?? []).map((file) => this.presentFile(file)) };
+  }
+
+  private periodicSlotCount(cadence: string, month: string) {
+    if (cadence === 'weekly') return 4;
+    const [yearText, monthText] = month.split('-');
+    const year = Number(yearText);
+    const monthIndex = Number(monthText) - 1;
+    const days = new Date(year, monthIndex + 1, 0).getDate();
+    let count = 0;
+    for (let day = 1; day <= days; day += 1) {
+      const dow = new Date(year, monthIndex, day).getDay();
+      if (dow !== 0 && dow !== 6) count += 1;
+    }
+    return count;
+  }
+
+  async toggleCheck(
+    actorNik: string,
+    departmentId: string,
+    targetId: string,
+    employeeNik: string,
+    month: string,
+    slotKey: string,
+    checked: boolean,
+    note?: string,
+  ) {
+    this.assertMonth(month);
+    const nik = this.assertNik(employeeNik);
+    if (actorNik.trim() !== nik) {
+      throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa mencentang ceklist');
+    }
+    const cleanSlot = slotKey?.trim().slice(0, 20);
+    if (!cleanSlot) throw new BadRequestException('Slot ceklist wajib diisi');
+    const target = await this.assertTarget(targetId);
+    if (target.cadence !== 'daily' && target.cadence !== 'weekly') {
+      throw new BadRequestException('Target ini bukan ceklist harian/mingguan');
+    }
+    const totalSlots = this.periodicSlotCount(target.cadence, month);
+    const pointLabel = await this.pointLabel(targetId);
+    const saved = await this.prisma.$transaction(async (tx) => {
+      const entry = await tx.dT_KPI_ENTRY.upsert({
+        where: { targetId_nik_month: { targetId, nik, month } },
+        create: { targetId, nik, month, workStatus: checked ? 'doing' : 'todo' },
+        update: {},
+      });
+      await tx.dT_KPI_ENTRY_CHECK.upsert({
+        where: { entryId_slotKey: { entryId: entry.id, slotKey: cleanSlot } },
+        create: {
+          entryId: entry.id,
+          slotKey: cleanSlot,
+          checked: Boolean(checked),
+          note: note?.trim() ? note.trim().slice(0, 500) : null,
+          checkedAt: checked ? new Date() : null,
+          checkedBy: checked ? actorNik.trim() : null,
+        },
+        update: {
+          checked: Boolean(checked),
+          ...(note !== undefined ? { note: note?.trim() ? note.trim().slice(0, 500) : null } : {}),
+          checkedAt: checked ? new Date() : null,
+          checkedBy: checked ? actorNik.trim() : null,
+        },
+      });
+      const checks = await tx.dT_KPI_ENTRY_CHECK.findMany({
+        where: { entryId: entry.id },
+        orderBy: { slotKey: 'asc' },
+      });
+      const checkedCount = checks.filter((item) => item.checked).length;
+      const nextStatus: WorkStatus =
+        checkedCount === 0 ? 'todo' : checkedCount >= totalSlots ? 'done' : 'doing';
+      await tx.dT_KPI_ENTRY.update({
+        where: { id: entry.id },
+        data: { workStatus: nextStatus },
+      });
+      await this.writeLog(tx, {
+        actorNik,
+        subjectNik: nik,
+        departmentId,
+        month,
+        entityType: 'entry',
+        entityId: entry.id,
+        kpiId: target.kpiId,
+        action: 'check',
+        summary: `${checked ? 'Ceklist' : 'Batal ceklist'} ${cleanSlot} "${pointLabel}" (${checkedCount}/${totalSlots})`,
+      });
+      return {
+        workStatus: nextStatus,
+        checks: checks.map((item) => ({
+          slotKey: item.slotKey,
+          checked: Boolean(item.checked),
+          note: item.note ?? null,
+          checkedAt: item.checkedAt?.toISOString() ?? null,
+          checkedBy: item.checkedBy?.trim() ?? null,
+        })),
+      };
+    });
+    return saved;
   }
 
   async requestReopen(
@@ -1050,6 +1172,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         dueMonth: number | null;
         dueShift: number | null;
         dueWorkday: number | null;
+        cadence?: string | null;
         pointGroup: number | null;
         pointWeight: Prisma.Decimal | number | null;
         pointText: string | null;
@@ -1074,6 +1197,7 @@ export class DailyTaskKpiService implements OnModuleInit {
           text: target.text,
           startDate: this.targetStart(month, target),
           dueDate: this.targetDue(month, target),
+          cadence: target.cadence ?? null,
           methodId: target.methodId,
           targetValue: target.targetValue == null ? null : Number(target.targetValue),
           pointGroup: target.pointGroup,
@@ -1123,6 +1247,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     bytes: number;
     url: string;
     kind?: string | null;
+    slotKey?: string | null;
     uploadedAt: Date;
   }) {
     return {
@@ -1132,6 +1257,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       size: file.bytes,
       url: file.url,
       kind: file.kind === 'extra' ? 'extra' as const : 'task' as const,
+      slotKey: file.slotKey ?? null,
       uploadedAt: file.uploadedAt.toISOString(),
     };
   }

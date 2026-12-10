@@ -239,6 +239,37 @@ export class DailyTaskController {
     }
   }
 
+  @Patch('targets/:targetId/check')
+  async toggleCheck(
+    @Req() request: AuthRequest,
+    @Param('targetId') targetId: string,
+    @Body()
+    body: {
+      departmentId: string;
+      nik: string;
+      month: string;
+      slotKey: string;
+      checked: boolean;
+      note?: string;
+    },
+  ) {
+    try {
+      const data = await this.kpiService.toggleCheck(
+        this.actor(request),
+        body.departmentId,
+        targetId,
+        body.nik,
+        body.month,
+        body.slotKey,
+        Boolean(body.checked),
+        body.note,
+      );
+      return new CommonResponse('Ceklist disimpan', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
   @Post('targets/:targetId/files/extra')
   @UseInterceptors(
     FileFieldsInterceptor([{ name: 'files', maxCount: 10 }], {
@@ -249,7 +280,7 @@ export class DailyTaskController {
   async extraFiles(
     @Req() request: AuthRequest,
     @Param('targetId') targetId: string,
-    @Body() body: { departmentId: string; nik: string; month: string },
+    @Body() body: { departmentId: string; nik: string; month: string; slotKey?: string },
     @UploadedFiles() uploaded?: { files?: Express.Multer.File[] },
   ) {
     try {
@@ -260,6 +291,7 @@ export class DailyTaskController {
         body.nik,
         body.month,
         uploaded?.files ?? [],
+        body.slotKey,
       );
       return new CommonResponse('File tambahan disimpan', HttpStatus.OK, data);
     } catch (error) {

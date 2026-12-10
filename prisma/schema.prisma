@@ -741,6 +741,7 @@ model DT_KPI_TARGET {
   pointDetail String?        @db.NVarChar(Max)
   dueShift    Int?
   dueWorkday  Int?
+  cadence     String?        @db.VarChar(20)
   sortOrder   Int            @default(0)
   kpi         DT_KPI         @relation(fields: [kpiId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   method      DT_KPI_METHOD? @relation(fields: [methodId], references: [id], onDelete: NoAction, onUpdate: NoAction)
@@ -760,11 +761,26 @@ model DT_KPI_ENTRY {
   note        String?             @db.NVarChar(2000)
   workStatus  String              @default("todo") @db.VarChar(20)
   submittedAt DateTime?
-  target      DT_KPI_TARGET       @relation(fields: [targetId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  target      DT_KPI_TARGET        @relation(fields: [targetId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   files       DT_KPI_ENTRY_FILE[]
+  checks      DT_KPI_ENTRY_CHECK[]
 
   @@unique([targetId, nik, month])
   @@index([nik, month])
+}
+
+model DT_KPI_ENTRY_CHECK {
+  id        String       @id @default(uuid()) @db.UniqueIdentifier
+  entryId   String       @db.UniqueIdentifier
+  slotKey   String       @db.VarChar(20)
+  checked   Boolean      @default(true)
+  note      String?      @db.NVarChar(500)
+  checkedAt DateTime?
+  checkedBy String?      @db.Char(8)
+  entry     DT_KPI_ENTRY @relation(fields: [entryId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([entryId, slotKey])
+  @@index([entryId])
 }
 
 model DT_KPI_ENTRY_FILE {
@@ -775,6 +791,7 @@ model DT_KPI_ENTRY_FILE {
   mimeType   String       @db.VarChar(100)
   bytes      Int
   kind       String       @default("task") @db.VarChar(20)
+  slotKey    String?      @db.VarChar(20)
   uploadedBy String       @db.Char(8)
   uploadedAt DateTime     @default(now())
   entry      DT_KPI_ENTRY @relation(fields: [entryId], references: [id], onDelete: Cascade, onUpdate: NoAction)
