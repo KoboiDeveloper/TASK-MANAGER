@@ -395,6 +395,15 @@ export class DailyTaskKpiService implements OnModuleInit {
       });
       return row;
     });
+    const actorName = await this.displayName(actorNik);
+    void this.notifyUsers(
+      [nik],
+      actorNik,
+      'KPI Baru',
+      `${actorName} menambahkan KPI "${kpi.title}"`,
+      this.sheetPath(departmentId, nik),
+      'kpi.realisasi',
+    );
     return this.presentKpi(kpi, '');
   }
 
@@ -457,6 +466,15 @@ export class DailyTaskKpiService implements OnModuleInit {
       return row;
     });
     if (!saved) throw new NotFoundException('KPI tidak ditemukan');
+    const actorName = await this.displayName(actorNik);
+    void this.notifyUsers(
+      [nik],
+      actorNik,
+      'KPI Diperbarui',
+      `${actorName} memperbarui KPI "${saved.title}"`,
+      this.sheetPath(departmentId, nik),
+      'kpi.realisasi',
+    );
     return this.presentKpi(saved, '');
   }
 
@@ -585,15 +603,15 @@ export class DailyTaskKpiService implements OnModuleInit {
     });
     if (saved.changed) {
       const name = await this.displayName(nik);
-      const heads = await this.headsOf(departmentId);
+      const supervisors = await this.supervisorsOf(departmentId, nik);
       void this.notifyUsers(
-        heads.map((head) => head.nik),
+        supervisors.map((head) => head.nik),
         nik,
         'Status KPI',
         `${name} mengubah status "${targetText}" menjadi ${WORK_STATUS[nextStatus]}`,
         this.sheetPath(departmentId, nik),
         'kpi.status',
-        heads,
+        supervisors,
       );
     }
     return { workStatus: this.workStatusOf(saved.row?.workStatus) };
@@ -686,15 +704,15 @@ export class DailyTaskKpiService implements OnModuleInit {
       return after;
     });
     const name = await this.displayName(nik);
-    const heads = await this.headsOf(departmentId);
+    const supervisors = await this.supervisorsOf(departmentId, nik);
     void this.notifyUsers(
-      heads.map((head) => head.nik),
+      supervisors.map((head) => head.nik),
       nik,
       'Status KPI',
       `${name} menyelesaikan target "${notifyLabel}"`,
       this.sheetPath(departmentId, nik),
       'kpi.status',
-      heads,
+      supervisors,
     );
     return {
       note: saved?.note ?? null,
@@ -766,15 +784,15 @@ export class DailyTaskKpiService implements OnModuleInit {
       return after;
     });
     const name = await this.displayName(nik);
-    const heads = await this.headsOf(departmentId);
+    const supervisors = await this.supervisorsOf(departmentId, nik);
     void this.notifyUsers(
-      heads.map((head) => head.nik),
+      supervisors.map((head) => head.nik),
       nik,
       'File tambahan KPI',
       `${name} menambah file tambahan pada "${notifyLabel}"`,
       this.sheetPath(departmentId, nik),
       'kpi.status',
-      heads,
+      supervisors,
     );
     return { files: (saved?.files ?? []).map((file) => this.presentFile(file)) };
   }
@@ -843,6 +861,7 @@ export class DailyTaskKpiService implements OnModuleInit {
         where: { entryId: entry.id },
         orderBy: { slotKey: 'asc' },
       });
+      const prevStatus = this.workStatusOf(entry.workStatus);
       const checkedCount = checks.filter((item) => item.checked).length;
       const nextStatus: WorkStatus =
         checkedCount === 0 ? 'todo' : checkedCount >= totalSlots ? 'done' : 'doing';
@@ -862,6 +881,8 @@ export class DailyTaskKpiService implements OnModuleInit {
         summary: `${checked ? 'Ceklist' : 'Batal ceklist'} ${cleanSlot} "${pointLabel}" (${checkedCount}/${totalSlots})`,
       });
       return {
+        completedNow: nextStatus === 'done' && prevStatus !== 'done',
+        checkedCount,
         workStatus: nextStatus,
         checks: checks.map((item) => ({
           slotKey: item.slotKey,
@@ -872,7 +893,20 @@ export class DailyTaskKpiService implements OnModuleInit {
         })),
       };
     });
-    return saved;
+    if (saved.completedNow) {
+      const name = await this.displayName(nik);
+      const supervisors = await this.supervisorsOf(departmentId, nik);
+      void this.notifyUsers(
+        supervisors.map((head) => head.nik),
+        nik,
+        'Ceklist KPI Selesai',
+        `${name} menyelesaikan seluruh ceklist "${pointLabel}" (${saved.checkedCount}/${totalSlots})`,
+        this.sheetPath(departmentId, nik),
+        'kpi.status',
+        supervisors,
+      );
+    }
+    return { workStatus: saved.workStatus, checks: saved.checks };
   }
 
   async requestReopen(
@@ -910,15 +944,15 @@ export class DailyTaskKpiService implements OnModuleInit {
     });
     const targetText = await this.targetText(targetId);
     const name = await this.displayName(nik);
-    const heads = await this.headsOf(departmentId);
+    const supervisors = await this.supervisorsOf(departmentId, nik);
     void this.notifyUsers(
-      heads.map((head) => head.nik),
+      supervisors.map((head) => head.nik),
       nik,
       'Permohonan pembukaan upload KPI',
       `${name} mengajukan pembukaan upload "${targetText}"`,
       this.sheetPath(departmentId, nik),
       'kpi.status',
-      heads,
+      supervisors,
     );
     return this.presentReopen(saved);
   }
@@ -1604,6 +1638,268 @@ export class DailyTaskKpiService implements OnModuleInit {
         AND LTRIM(RTRIM(CONVERT(varchar(30), l.DepartemenIDLng))) = ${id}
     `;
     return rows.filter((row) => row.nik);
+  }
+
+  /** Gabungan HEAD departemen + Manager/SM HRIS di departemen tersebut (deduplikasi, tanpa subjek). */
+  private async supervisorsOf(departmentId: string, employeeNik?: string) {
+    const id = departmentId.trim();
+    if (!/^\d+$/.test(id)) return [];
+    const subject = employeeNik?.trim() ?? '';
+    const rows = await this.prisma.$queryRaw<
+      { nik: string; email: string | null; nama: string | null; position: string | null }[]
+    >`
+      SELECT LTRIM(RTRIM(u.nik)) AS nik,
+             NULLIF(LTRIM(RTRIM(u.email)), '') AS email,
+             u.nama AS nama,
+             j.JabatanStr AS position
+      FROM DT_USER u
+      INNER JOIN hris.dbo.tblpegawai t1
+        ON LTRIM(RTRIM(t1.NomorIndukStr)) COLLATE DATABASE_DEFAULT = LTRIM(RTRIM(u.nik)) COLLATE DATABASE_DEFAULT
+      INNER JOIN (
+        SELECT
+          tj.PegawaiIDLng,
+          tj.DepartemenIDLng,
+          tj.JabatanIDLng,
+          ROW_NUMBER() OVER (PARTITION BY tj.PegawaiIDLng ORDER BY tj.PegawaiJabatanIDLng DESC) AS rn
+        FROM hris.dbo.tblpegawaijabatan tj
+      ) l ON l.PegawaiIDLng = t1.PegawaiIDLng AND l.rn = 1
+      LEFT JOIN hris.dbo.tbljabatan j ON j.JabatanIDLng = l.JabatanIDLng
+      WHERE u.statusActive = 1
+        AND LTRIM(RTRIM(CONVERT(varchar(30), l.DepartemenIDLng))) = ${id}
+        AND (
+          u.roleId = 'HEAD'
+          OR UPPER(ISNULL(j.JabatanStr, '')) LIKE '%MANAGER%'
+          OR UPPER(ISNULL(j.JabatanStr, '')) LIKE '%KEPALA%'
+          OR UPPER(ISNULL(j.JabatanStr, '')) LIKE '%HEAD%'
+        )
+    `;
+    const seen = new Set<string>();
+    const out: { nik: string; email: string | null; nama: string | null }[] = [];
+    for (const row of rows) {
+      const nik = row.nik?.trim();
+      if (!nik || nik === subject || seen.has(nik)) continue;
+      seen.add(nik);
+      out.push({ nik, email: row.email, nama: row.nama });
+    }
+    return out;
+  }
+
+  /** Cron pagi (08:30 WIB, Senin–Jumat): pengingat jatuh tempo target KPI bulanan & mingguan. */
+  async sendKpiDueReminders(nowWib: Date): Promise<{ usersNotified: number; emailsSent: number }> {
+    const year = nowWib.getUTCFullYear();
+    const monthIndex = nowWib.getUTCMonth();
+    const day = nowWib.getUTCDate();
+    const monthKey = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
+    const todayIso = `${monthKey}-${String(day).padStart(2, '0')}`;
+    const tomorrow = new Date(Date.UTC(year, monthIndex, day + 1));
+    const tomorrowIso = `${tomorrow.getUTCFullYear()}-${String(tomorrow.getUTCMonth() + 1).padStart(2, '0')}-${String(tomorrow.getUTCDate()).padStart(2, '0')}`;
+    const lastDay = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+
+    const weekSlotDueToday =
+      day === 7 ? 'W1' : day === 14 ? 'W2' : day === 21 ? 'W3' : day === lastDay ? 'W4' : null;
+
+    const kpis = await this.prisma.dT_KPI.findMany({
+      where: { ownerNik: { not: null } },
+      include: { targets: { orderBy: { sortOrder: 'asc' } } },
+    });
+    const targetIds = kpis.flatMap((kpi) => kpi.targets.map((target) => target.id));
+    if (!targetIds.length) return { usersNotified: 0, emailsSent: 0 };
+
+    const entries = await this.prisma.dT_KPI_ENTRY.findMany({
+      where: { month: monthKey, targetId: { in: targetIds } },
+      include: { checks: true },
+    });
+    const entryByKey = new Map(entries.map((entry) => [`${entry.nik.trim()}|${entry.targetId}`, entry]));
+
+    const itemsByNik = new Map<string, string[]>();
+    for (const kpi of kpis) {
+      const nik = kpi.ownerNik?.trim();
+      if (!nik) continue;
+      for (const target of kpi.targets) {
+        const entry = entryByKey.get(`${nik}|${target.id}`);
+        if (entry?.workStatus === 'done') continue;
+        const label = target.pointText?.trim() || target.text.trim();
+        if (target.cadence === 'daily') continue;
+        if (target.cadence === 'weekly') {
+          if (!weekSlotDueToday) continue;
+          const checked = entry?.checks.some((c) => c.slotKey === weekSlotDueToday && c.checked);
+          if (!checked) {
+            const list = itemsByNik.get(nik) ?? [];
+            list.push(`[Mingguan ${weekSlotDueToday}] ${label}`);
+            itemsByNik.set(nik, list);
+          }
+          continue;
+        }
+        const due = this.targetDue(monthKey, target);
+        if (!due) continue;
+        if (due < todayIso) {
+          const list = itemsByNik.get(nik) ?? [];
+          list.push(`[Terlambat · ${due}] ${label}`);
+          itemsByNik.set(nik, list);
+        } else if (due === todayIso) {
+          const list = itemsByNik.get(nik) ?? [];
+          list.push(`[Jatuh Tempo Hari Ini] ${label}`);
+          itemsByNik.set(nik, list);
+        } else if (due === tomorrowIso) {
+          const list = itemsByNik.get(nik) ?? [];
+          list.push(`[Besok · ${due}] ${label}`);
+          itemsByNik.set(nik, list);
+        }
+      }
+    }
+
+    return this.dispatchKpiSummaries(
+      itemsByNik,
+      'Pengingat Target KPI',
+      (count) => `Anda memiliki ${count} target KPI yang perlu ditindaklanjuti hari ini:`,
+    );
+  }
+
+  /** Cron sore (16:00 WIB, Senin–Jumat): 1 pengingat ceklist harian yang belum dicentang hari ini. */
+  async sendDailyChecklistAfternoonReminder(nowWib: Date): Promise<{ usersNotified: number; emailsSent: number }> {
+    const year = nowWib.getUTCFullYear();
+    const monthIndex = nowWib.getUTCMonth();
+    const day = nowWib.getUTCDate();
+    const monthKey = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
+    const todayIso = `${monthKey}-${String(day).padStart(2, '0')}`;
+
+    const kpis = await this.prisma.dT_KPI.findMany({
+      where: { ownerNik: { not: null }, targets: { some: { cadence: 'daily' } } },
+      include: { targets: { where: { cadence: 'daily' }, orderBy: { sortOrder: 'asc' } } },
+    });
+    const targetIds = kpis.flatMap((kpi) => kpi.targets.map((target) => target.id));
+    if (!targetIds.length) return { usersNotified: 0, emailsSent: 0 };
+
+    const entries = await this.prisma.dT_KPI_ENTRY.findMany({
+      where: { month: monthKey, targetId: { in: targetIds } },
+      include: { checks: { where: { slotKey: todayIso, checked: true } } },
+    });
+    const checkedKeys = new Set(
+      entries.filter((entry) => entry.checks.length > 0).map((entry) => `${entry.nik.trim()}|${entry.targetId}`),
+    );
+
+    const itemsByNik = new Map<string, string[]>();
+    for (const kpi of kpis) {
+      const nik = kpi.ownerNik?.trim();
+      if (!nik) continue;
+      for (const target of kpi.targets) {
+        if (checkedKeys.has(`${nik}|${target.id}`)) continue;
+        const list = itemsByNik.get(nik) ?? [];
+        list.push(`[Harian · ${todayIso}] ${target.pointText?.trim() || target.text.trim()}`);
+        itemsByNik.set(nik, list);
+      }
+    }
+
+    return this.dispatchKpiSummaries(
+      itemsByNik,
+      'Pengingat Ceklist Harian KPI',
+      (count) => `Masih ada ${count} ceklist harian KPI hari ini (${todayIso}) yang belum dicentang:`,
+    );
+  }
+
+  /** Cron atasan (09:00 WIB, Senin–Jumat): ringkasan pending realisasi & permohonan reopen per departemen. */
+  async sendSupervisorKpiDigest(nowWib: Date): Promise<{ usersNotified: number; emailsSent: number }> {
+    const year = nowWib.getUTCFullYear();
+    const monthIndex = nowWib.getUTCMonth();
+    const monthKey = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
+
+    const [missingEntries, pendingReopens] = await Promise.all([
+      this.prisma.dT_KPI_ENTRY.findMany({
+        where: { month: monthKey, workStatus: 'done', OR: [{ realisasi: null }, { realisasi: '' }] },
+        include: { target: { select: { pointText: true, text: true } } },
+      }),
+      this.prisma.dT_KPI_REOPEN.findMany({
+        where: { month: monthKey, status: 'pending' },
+        include: { target: { select: { pointText: true, text: true } } },
+      }),
+    ]);
+
+    if (!missingEntries.length && !pendingReopens.length) return { usersNotified: 0, emailsSent: 0 };
+
+    const deptCache = new Map<string, string | null>();
+    const deptOfCached = async (nik: string) => {
+      if (!deptCache.has(nik)) deptCache.set(nik, await this.departmentOf(nik));
+      return deptCache.get(nik) ?? null;
+    };
+
+    const itemsByDept = new Map<string, string[]>();
+    for (const entry of missingEntries) {
+      const nik = entry.nik.trim();
+      const dept = await deptOfCached(nik);
+      if (!dept) continue;
+      const list = itemsByDept.get(dept) ?? [];
+      list.push(`[Realisasi belum diisi · ${nik}] ${entry.target.pointText?.trim() || entry.target.text}`);
+      itemsByDept.set(dept, list);
+    }
+    for (const reopen of pendingReopens) {
+      const nik = reopen.nik.trim();
+      const dept = await deptOfCached(nik);
+      if (!dept) continue;
+      const list = itemsByDept.get(dept) ?? [];
+      list.push(`[Permohonan buka upload · ${nik}] ${reopen.target.pointText?.trim() || reopen.target.text}`);
+      itemsByDept.set(dept, list);
+    }
+
+    const itemsBySupervisor = new Map<string, string[]>();
+    for (const [dept, items] of itemsByDept.entries()) {
+      const supervisors = await this.supervisorsOf(dept);
+      for (const sup of supervisors) {
+        const list = itemsBySupervisor.get(sup.nik) ?? [];
+        list.push(...items);
+        itemsBySupervisor.set(sup.nik, list);
+      }
+    }
+
+    return this.dispatchKpiSummaries(
+      itemsBySupervisor,
+      'Rekap Tindak Lanjut KPI Tim',
+      (count) => `Ada ${count} item KPI tim yang menunggu tindak lanjut Anda:`,
+    );
+  }
+
+  private async dispatchKpiSummaries(
+    itemsByNik: Map<string, string[]>,
+    title: string,
+    introOf: (count: number) => string,
+  ): Promise<{ usersNotified: number; emailsSent: number }> {
+    const niks = Array.from(itemsByNik.keys());
+    if (!niks.length) return { usersNotified: 0, emailsSent: 0 };
+    const users = await this.prisma.dT_USER.findMany({
+      where: { nik: { in: niks }, statusActive: true },
+      select: { nik: true, nama: true, email: true },
+    });
+    let usersNotified = 0;
+    let emailsSent = 0;
+    for (const user of users) {
+      const nik = user.nik.trim();
+      const items = itemsByNik.get(nik) ?? [];
+      if (!items.length) continue;
+      const intro = introOf(items.length);
+      this.pushService.notifyUser(nik, {
+        type: 'kpi.reminder',
+        title,
+        body: intro,
+        url: '/dashboard/daily-task',
+        tag: `kpi.reminder:${nik}`,
+      });
+      usersNotified += 1;
+      const email = user.email?.trim();
+      if (!email) continue;
+      try {
+        await this.mailService.sendDailyTaskSummary({
+          to: email,
+          name: user.nama?.trim() || nik,
+          title,
+          intro,
+          items,
+          path: '/dashboard/daily-task',
+        });
+        emailsSent += 1;
+      } catch (error) {
+        this.logger.warn(`Email ringkasan KPI ke ${nik} gagal: ${(error as Error).message}`);
+      }
+    }
+    return { usersNotified, emailsSent };
   }
 
   private async notifyUsers(

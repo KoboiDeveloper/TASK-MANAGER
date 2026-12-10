@@ -9,5 +9,6 @@ import { DailyTaskKpiService } from './daily-task-kpi.service';
   imports: [StorageModule, MailModule],
   controllers: [DailyTaskController],
   providers: [DailyTaskService, DailyTaskKpiService],
+  exports: [DailyTaskKpiService],
 })
 export class DailyTaskModule {}

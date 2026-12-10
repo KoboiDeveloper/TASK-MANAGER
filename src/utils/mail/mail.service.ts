@@ -1102,5 +1102,52 @@ export class MailService implements OnModuleInit {
       text: `${params.message}\n${href}`,
     });
   }
+
+  async sendDailyTaskSummary(params: {
+    to: string;
+    name: string;
+    title: string;
+    intro: string;
+    items: string[];
+    path: string;
+  }): Promise<void> {
+    const to = params.to?.trim();
+    if (!to || !params.items.length) return;
+    const base = this.domain || 'http://localhost:3000';
+    const path = params.path.startsWith('/') ? params.path : `/${params.path}`;
+    const href = `${base.replace(/\/$/, '')}${path}`;
+    const title = this.esc(params.title);
+    const name = this.esc(params.name);
+    const intro = this.esc(params.intro);
+    const listHtml = params.items
+      .slice(0, 15)
+      .map((item) => `<li style="margin: 6px 0; color: #334155;">${this.esc(item)}</li>`)
+      .join('');
+    const more =
+      params.items.length > 15
+        ? `<p style="font-size: 13px; color: #64748b;">...dan ${params.items.length - 15} lainnya.</p>`
+        : '';
+    const html = `
+  <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden; background-color: #ffffff;">
+    <div style="background-color: #082988; padding: 20px; color: white;">
+      <h2 style="margin: 0; font-size: 18px;">${title}</h2>
+    </div>
+    <div style="padding: 24px 20px;">
+      <p style="font-size: 15px; color: #334155; margin-top: 0;">Halo ${name},</p>
+      <p style="font-size: 14px; color: #334155; line-height: 1.5;">${intro}</p>
+      <ul style="font-size: 13px; line-height: 1.5; padding-left: 18px;">${listHtml}</ul>
+      ${more}
+      <p style="margin: 24px 0 0;">
+        <a href="${this.esc(href)}" style="display: inline-block; background: #082988; color: #ffffff; text-decoration: none; padding: 10px 16px; border-radius: 8px; font-size: 14px; font-weight: 700;">Buka Daily Task</a>
+      </p>
+    </div>
+  </div>`;
+    await this.deliver({
+      to,
+      subject: params.title,
+      html,
+      text: `${params.intro}\n${params.items.map((item) => `- ${item}`).join('\n')}\n${href}`,
+    });
+  }
 }
 

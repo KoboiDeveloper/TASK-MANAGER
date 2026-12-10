@@ -6,6 +6,7 @@ import { DT_IMAGES } from '@prisma/client';
 import { DropboxStorageService } from '../../storage/dropbox.storage.service';
 import { MailService } from '../mail/mail.service';
 import { PushService } from '../../notifications/push.service';
+import { DailyTaskKpiService } from '../../daily-task/daily-task-kpi.service';
 
 type ImageRow = Pick<DT_IMAGES, 'id' | 'url' | 'createdAt'>;
 
@@ -70,6 +71,7 @@ export class CronjobService {
     private readonly storageService: DropboxStorageService,
     private readonly mailService: MailService,
     private readonly pushService: PushService,
+    private readonly dailyTaskKpiService: DailyTaskKpiService,
   ) {}
 
   /** ⏱ TEST: tanggal 29 jam 16:49 WIB (ganti ke '0 0 0 29 * *' untuk produksi) */
@@ -387,5 +389,39 @@ export class CronjobService {
     );
 
     return { usersProcessed, emailsSent, durationMs };
+  }
+
+  private nowWib(): Date {
+    return new Date(Date.now() + 7 * 60 * 60 * 1000);
+  }
+
+  /** Pengingat jatuh tempo KPI (Bulanan & Mingguan) — 08:30 WIB, Senin–Jumat */
+  @Cron('0 30 8 * * 1-5', { timeZone: 'Asia/Jakarta' })
+  async sendKpiDueRemindersCron() {
+    const result = await this.dailyTaskKpiService.sendKpiDueReminders(this.nowWib());
+    this.logger.log(
+      `KPI due reminders: ${result.usersNotified} users notified, ${result.emailsSent} emails sent`,
+    );
+    return result;
+  }
+
+  /** Rekap tindak lanjut KPI untuk HEAD & Manager — 09:00 WIB, Senin–Jumat */
+  @Cron('0 0 9 * * 1-5', { timeZone: 'Asia/Jakarta' })
+  async sendSupervisorKpiDigestCron() {
+    const result = await this.dailyTaskKpiService.sendSupervisorKpiDigest(this.nowWib());
+    this.logger.log(
+      `KPI supervisor digest: ${result.usersNotified} supervisors notified, ${result.emailsSent} emails sent`,
+    );
+    return result;
+  }
+
+  /** Pengingat sore ceklist harian KPI yang belum dicentang — 16:00 WIB, Senin–Jumat */
+  @Cron('0 0 16 * * 1-5', { timeZone: 'Asia/Jakarta' })
+  async sendDailyChecklistAfternoonReminderCron() {
+    const result = await this.dailyTaskKpiService.sendDailyChecklistAfternoonReminder(this.nowWib());
+    this.logger.log(
+      `KPI daily checklist reminder: ${result.usersNotified} users notified, ${result.emailsSent} emails sent`,
+    );
+    return result;
   }
 }

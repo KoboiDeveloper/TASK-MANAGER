@@ -5,9 +5,10 @@ import { CronjobService } from './cronjob.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StorageModule } from '../../storage/storage.module';
 import { MailModule } from '../mail/mail.module';
+import { DailyTaskModule } from '../../daily-task/daily-task.module';
 
 @Module({
-  imports: [ScheduleModule.forRoot(), StorageModule, MailModule],
+  imports: [ScheduleModule.forRoot(), StorageModule, MailModule, DailyTaskModule],
   providers: [CronjobService, PrismaService],
   exports: [CronjobService],
 })

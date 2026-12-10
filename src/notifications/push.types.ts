@@ -39,6 +39,7 @@ export const PUSH_TYPE_CATEGORY: Record<string, PushCategory> = {
   'task.removed': 'pushTask',
   'kpi.status': 'pushTask',
   'kpi.realisasi': 'pushTask',
+  'kpi.reminder': 'pushDigest',
 
   'project.member_added': 'pushProject',
   'project.role_changed': 'pushProject',
