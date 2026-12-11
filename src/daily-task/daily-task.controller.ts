@@ -42,6 +42,16 @@ export class DailyTaskController {
     }
   }
 
+  @Get('my-projects')
+  async myProjects(@Req() request: AuthRequest) {
+    try {
+      const data = await this.kpiService.myProjects(this.actor(request));
+      return new CommonResponse('Daftar project user', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
   @Get('masters')
   async masters() {
     try {
@@ -356,7 +366,7 @@ export class DailyTaskController {
   async files(
     @Req() request: AuthRequest,
     @Param('targetId') targetId: string,
-    @Body() body: { departmentId: string; nik: string; month: string; note?: string },
+    @Body() body: { departmentId: string; nik: string; month: string; note?: string; projectId?: string },
     @UploadedFiles() uploaded?: { files?: Express.Multer.File[] },
   ) {
     try {
@@ -368,6 +378,7 @@ export class DailyTaskController {
         body.month,
         body.note ?? '',
         uploaded?.files ?? [],
+        body.projectId,
       );
       return new CommonResponse('Task disimpan', HttpStatus.OK, data);
     } catch (error) {

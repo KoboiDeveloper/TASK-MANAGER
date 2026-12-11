@@ -146,6 +146,7 @@ model DT_PROJECT {
   invitations LOG_INVITATION_PROJECT[]
   galleryItems DT_PROJECT_GALLERY_ITEM[]
   galleryFiles DT_PROJECT_GALLERY_FILE[]
+  kpiEntries   DT_KPI_ENTRY[]
 }
 
 /// ================================
@@ -761,7 +762,9 @@ model DT_KPI_ENTRY {
   note        String?             @db.NVarChar(2000)
   workStatus  String              @default("todo") @db.VarChar(20)
   submittedAt DateTime?
+  projectId   String?             @db.UniqueIdentifier
   target      DT_KPI_TARGET        @relation(fields: [targetId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  project     DT_PROJECT?          @relation(fields: [projectId], references: [id], onDelete: SetNull, onUpdate: NoAction)
   files       DT_KPI_ENTRY_FILE[]
   checks      DT_KPI_ENTRY_CHECK[]
 

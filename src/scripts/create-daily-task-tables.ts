@@ -132,6 +132,8 @@ const statements = [
    )`,
   `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'DT_KPI_ENTRY_CHECK_entryId_idx' AND object_id = OBJECT_ID(N'dbo.DT_KPI_ENTRY_CHECK'))
    CREATE INDEX DT_KPI_ENTRY_CHECK_entryId_idx ON dbo.DT_KPI_ENTRY_CHECK (entryId)`,
+  `IF COL_LENGTH('dbo.DT_KPI_ENTRY', 'projectId') IS NULL
+   ALTER TABLE dbo.DT_KPI_ENTRY ADD projectId UNIQUEIDENTIFIER NULL`,
 ];
 
 async function main() {

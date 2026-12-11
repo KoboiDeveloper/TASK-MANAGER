@@ -158,6 +158,23 @@ export class DailyTaskKpiService implements OnModuleInit {
     return { id: saved.id, min: saved.min, label: saved.label };
   }
 
+  async myProjects(actorNik: string) {
+    const nik = this.assertNik(actorNik);
+    const rows = await this.prisma.dT_PROJECT.findMany({
+      where: {
+        isArchive: false,
+        OR: [
+          { createdBy: nik },
+          { members: { some: { nik } } },
+          { tasks: { some: { assignees: { some: { nik } } } } },
+        ],
+      },
+      select: { id: true, name: true, color: true },
+      orderBy: { name: 'asc' },
+    });
+    return rows.map((row) => ({ id: row.id, name: row.name, color: row.color ?? null }));
+  }
+
   async sheet(actorNik: string, departmentId: string, nik: string, month: string) {
     this.assertMonth(month);
     const departmentKey = departmentId.trim();
@@ -194,6 +211,7 @@ export class DailyTaskKpiService implements OnModuleInit {
             include: {
               files: { orderBy: { uploadedAt: 'asc' } },
               checks: { orderBy: { slotKey: 'asc' } },
+              project: { select: { id: true, name: true, color: true } },
             },
           }),
           this.prisma.dT_KPI_REOPEN.findMany({
@@ -214,6 +232,9 @@ export class DailyTaskKpiService implements OnModuleInit {
           submittedAt: entry.submittedAt?.toISOString() ?? null,
           note: entry.note,
           workStatus: this.workStatusOf(entry.workStatus),
+          project: entry.project
+            ? { id: entry.project.id, name: entry.project.name, color: entry.project.color ?? null }
+            : null,
           files: entry.files.map((file) => this.presentFile(file)),
           checks: entry.checks.map((check) => ({
             slotKey: check.slotKey,
@@ -625,6 +646,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     month: string,
     note: string,
     files: Express.Multer.File[],
+    projectId?: string,
   ) {
     this.assertMonth(month);
     const nik = this.assertNik(employeeNik);
@@ -632,7 +654,30 @@ export class DailyTaskKpiService implements OnModuleInit {
       throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa mengunggah file');
     }
     const trimmed = note?.trim() ?? '';
-    if (!trimmed && files.length === 0) throw new BadRequestException('Isi keterangan atau lampirkan file');
+    const cleanProjectId = projectId?.trim() || null;
+    if (!trimmed && files.length === 0 && !cleanProjectId) {
+      throw new BadRequestException('Isi keterangan, pilih project, atau lampirkan file');
+    }
+    let linkedProject: { id: string; name: string; color: string | null } | null = null;
+    if (cleanProjectId) {
+      const isUuid =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanProjectId);
+      const found = await this.prisma.dT_PROJECT.findFirst({
+        where: {
+          ...(isUuid ? { id: cleanProjectId } : { shortId: cleanProjectId }),
+          OR: [
+            { createdBy: nik },
+            { members: { some: { nik } } },
+            { tasks: { some: { assignees: { some: { nik } } } } },
+          ],
+        },
+        select: { id: true, name: true, color: true },
+      });
+      if (!found) {
+        throw new BadRequestException('Project tidak ditemukan atau tidak bisa diakses');
+      }
+      linkedProject = { id: found.id, name: found.name, color: found.color ?? null };
+    }
     const target = await this.assertTarget(targetId);
     if (
       this.isPastDue(this.targetDue(month, target)) &&
@@ -674,8 +719,19 @@ export class DailyTaskKpiService implements OnModuleInit {
       });
       const entry = await tx.dT_KPI_ENTRY.upsert({
         where: { targetId_nik_month: { targetId, nik, month } },
-        create: { targetId, nik, month, note: trimmed || null, workStatus: 'done' },
-        update: { ...(trimmed ? { note: trimmed } : {}), workStatus: 'done' },
+        create: {
+          targetId,
+          nik,
+          month,
+          note: trimmed || null,
+          projectId: linkedProject?.id ?? null,
+          workStatus: 'done',
+        },
+        update: {
+          ...(trimmed ? { note: trimmed } : {}),
+          ...(linkedProject ? { projectId: linkedProject.id } : {}),
+          workStatus: 'done',
+        },
       });
       if (uploaded.length) {
         await tx.dT_KPI_ENTRY_FILE.createMany({
@@ -717,6 +773,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     return {
       note: saved?.note ?? null,
       workStatus: 'done' as const,
+      project: linkedProject,
       files: (saved?.files ?? []).map((file) => this.presentFile(file)),
     };
   }
