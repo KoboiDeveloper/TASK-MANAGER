@@ -158,6 +158,316 @@ export class DailyTaskKpiService implements OnModuleInit {
     return { id: saved.id, min: saved.min, label: saved.label };
   }
 
+  private startOfTodayWib(): Date {
+    const nowWib = new Date(Date.now() + 7 * 3600 * 1000);
+    const y = nowWib.getUTCFullYear();
+    const m = String(nowWib.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(nowWib.getUTCDate()).padStart(2, '0');
+    return new Date(`${y}-${m}-${d}T00:00:00+07:00`);
+  }
+
+  private monthOfDateWib(date: Date): string {
+    const wib = new Date(date.getTime() + 7 * 3600 * 1000);
+    const y = wib.getUTCFullYear();
+    const m = String(wib.getUTCMonth() + 1).padStart(2, '0');
+    return `${y}-${m}`;
+  }
+
+  private isDueDateBeforeTodayWib(dueDate: Date | null): boolean {
+    if (!dueDate) return false;
+    const dueWib = new Date(dueDate.getTime() + 7 * 3600 * 1000);
+    const nowWib = new Date(Date.now() + 7 * 3600 * 1000);
+    const dueKey =
+      dueWib.getUTCFullYear() * 10000 + (dueWib.getUTCMonth() + 1) * 100 + dueWib.getUTCDate();
+    const todayKey =
+      nowWib.getUTCFullYear() * 10000 + (nowWib.getUTCMonth() + 1) * 100 + nowWib.getUTCDate();
+    return dueKey < todayKey;
+  }
+
+  private async findProjectTask(rawId: string) {
+    const key = rawId?.trim();
+    if (!key) throw new NotFoundException('Task tidak ditemukan');
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key);
+    const task = await this.prisma.dT_TASK.findFirst({
+      where: isUuid ? { id: key } : { shortId: key },
+      include: {
+        project: { select: { id: true, name: true, createdBy: true, shortId: true } },
+        assignees: { include: { user: { select: { nik: true, nama: true } } } },
+        kpiLinks: {
+          include: {
+            target: {
+              select: {
+                id: true,
+                text: true,
+                pointText: true,
+                kpi: { select: { id: true, title: true } },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!task) throw new NotFoundException('Task tidak ditemukan');
+    return task;
+  }
+
+  private jobdescLabel(target: { pointText?: string | null; text?: string | null }) {
+    return target.pointText?.trim() || target.text?.trim() || 'Jobdesc';
+  }
+
+  private async isProjectOwner(projectId: string, createdBy: string, actorNik: string) {
+    const nik = actorNik.trim();
+    if (createdBy.trim() === nik) return true;
+    const member = await this.prisma.dT_MEMBER_PROJECT.findFirst({
+      where: { projectId, nik, id_dt_project_role: 'OWNER' },
+      select: { id: true },
+    });
+    return Boolean(member);
+  }
+
+  async projectTaskKpiOptions(actorNik: string, rawTaskId: string) {
+    const nik = this.assertNik(actorNik);
+    const task = await this.findProjectTask(rawTaskId);
+    const canEdit = await this.isProjectOwner(task.id_dt_project, task.project.createdBy, nik);
+    const linkByNik = new Map(task.kpiLinks.map((l) => [l.assigneeNik.trim(), l]));
+
+    const assignees = await Promise.all(
+      task.assignees.map(async (assignee) => {
+        const aNik = assignee.nik.trim();
+        const deptId = await this.departmentOf(aNik);
+        const [personalKpis, deptKpis] = await Promise.all([
+          this.prisma.dT_KPI.findMany({
+            where: { ownerNik: aNik },
+            include: { targets: { orderBy: { sortOrder: 'asc' } } },
+            orderBy: { sortOrder: 'asc' },
+          }),
+          deptId
+            ? this.prisma.dT_KPI.findMany({
+                where: { departmentId: deptId, ownerNik: null },
+                include: { targets: { orderBy: { sortOrder: 'asc' } } },
+                orderBy: { sortOrder: 'asc' },
+              })
+            : Promise.resolve([]),
+        ]);
+        const kpiList = personalKpis.length > 0 ? personalKpis : deptKpis;
+        const link = linkByNik.get(aNik);
+        return {
+          nik: aNik,
+          nama: assignee.user?.nama?.trim() || aNik,
+          departmentId: deptId,
+          linkedTargetId: link?.targetId ?? null,
+          linkedTargetLabel: link ? this.jobdescLabel(link.target) : null,
+          jobdescs: kpiList.flatMap((k) =>
+            k.targets.map((t) => ({
+              id: t.id,
+              label: this.jobdescLabel(t),
+              kpiTitle: k.title,
+              pointWeight: t.pointWeight ? Number(t.pointWeight) : null,
+            })),
+          ),
+          kpis: kpiList.map((k) => ({
+            id: k.id,
+            title: k.title,
+            targets: k.targets.map((t) => ({
+              id: t.id,
+              text: this.jobdescLabel(t),
+              fullText: t.text,
+              pointText: t.pointText ?? null,
+              pointWeight: t.pointWeight ? Number(t.pointWeight) : null,
+            })),
+          })),
+        };
+      }),
+    );
+
+    return {
+      taskId: task.id,
+      shortId: task.shortId,
+      name: task.name,
+      dueDate: task.dueDate?.toISOString() ?? null,
+      kpiDecision: (task.kpiDecision || 'UNSET') as 'UNSET' | 'INCLUDE' | 'EXCLUDE',
+      canEdit,
+      isOverdueForKpi: this.isDueDateBeforeTodayWib(task.dueDate),
+      assignees,
+    };
+  }
+
+  async saveProjectTaskKpiLink(
+    actorNik: string,
+    rawTaskId: string,
+    input: {
+      decision: 'INCLUDE' | 'EXCLUDE';
+      links?: Array<{ assigneeNik: string; targetId: string }>;
+    },
+  ) {
+    const nik = this.assertNik(actorNik);
+    const task = await this.findProjectTask(rawTaskId);
+    const isOwner = await this.isProjectOwner(task.id_dt_project, task.project.createdBy, nik);
+    if (!isOwner) {
+      throw new ForbiddenException('Hanya Project Owner yang bisa menentukan status KPI task ini');
+    }
+    const decision = input.decision === 'INCLUDE' ? 'INCLUDE' : 'EXCLUDE';
+
+    if (decision === 'EXCLUDE') {
+      await this.prisma.$transaction(async (tx) => {
+        const prevLinks = await tx.dT_TASK_KPI_LINK.findMany({ where: { taskId: task.id } });
+        await tx.dT_TASK_KPI_LINK.deleteMany({ where: { taskId: task.id } });
+        await tx.dT_TASK.update({
+          where: { id: task.id },
+          data: { kpiDecision: 'EXCLUDE' },
+        });
+        for (const prev of prevLinks) {
+          const deptId = (await this.departmentOf(prev.assigneeNik.trim())) ?? '';
+          await this.writeLog(tx, {
+            actorNik: nik,
+            subjectNik: prev.assigneeNik.trim(),
+            departmentId: deptId || null,
+            month: prev.month,
+            entityType: 'entry',
+            entityId: prev.id,
+            action: 'task_kpi_unlink',
+            summary: `Task project "${task.name}" (${task.project.name}) ditandai tidak masuk KPI`,
+            before: prev,
+            after: { decision: 'EXCLUDE' },
+          });
+        }
+      });
+      return this.projectTaskKpiOptions(nik, task.id);
+    }
+
+    if (!task.dueDate) {
+      throw new BadRequestException(
+        'Tenggat (Batas Waktu) wajib diisi sebelum memasukkan task ke Daily Task KPI',
+      );
+    }
+    if (this.isDueDateBeforeTodayWib(task.dueDate)) {
+      throw new BadRequestException(
+        'Task dengan tenggat yang sudah lewat dari tanggal hari ini tidak dapat dimasukkan ke KPI',
+      );
+    }
+    const assigneeSet = new Set(task.assignees.map((a) => a.nik.trim()));
+    if (assigneeSet.size === 0) {
+      throw new BadRequestException(
+        'Tentukan Penanggung Jawab (Assignee) terlebih dahulu sebelum memasukkan task ke KPI',
+      );
+    }
+    const cleanLinks = (input.links ?? [])
+      .map((l) => ({
+        assigneeNik: String(l.assigneeNik ?? '').trim(),
+        targetId: String(l.targetId ?? '').trim(),
+      }))
+      .filter((l) => l.assigneeNik && l.targetId && assigneeSet.has(l.assigneeNik));
+    if (cleanLinks.length === 0) {
+      throw new BadRequestException('Pilih minimal satu KPI Jobdesc untuk penanggung jawab task');
+    }
+
+    const targetRows = await this.prisma.dT_KPI_TARGET.findMany({
+      where: { id: { in: Array.from(new Set(cleanLinks.map((l) => l.targetId))) } },
+      select: {
+        id: true,
+        kpiId: true,
+        text: true,
+        pointText: true,
+        kpi: { select: { title: true } },
+      },
+    });
+    const targetMap = new Map(targetRows.map((t) => [t.id, t]));
+    const validLinks = cleanLinks.filter((l) => targetMap.has(l.targetId));
+    if (validLinks.length === 0) {
+      throw new BadRequestException('Target KPI yang dipilih tidak ditemukan');
+    }
+
+    const month = this.monthOfDateWib(task.dueDate);
+    await this.prisma.$transaction(async (tx) => {
+      const beforeLinks = await tx.dT_TASK_KPI_LINK.findMany({ where: { taskId: task.id } });
+      await tx.dT_TASK_KPI_LINK.deleteMany({ where: { taskId: task.id } });
+      await tx.dT_TASK.update({
+        where: { id: task.id },
+        data: { kpiDecision: 'INCLUDE' },
+      });
+      for (const link of validLinks) {
+        const created = await tx.dT_TASK_KPI_LINK.create({
+          data: {
+            taskId: task.id,
+            assigneeNik: link.assigneeNik,
+            targetId: link.targetId,
+            month,
+            linkedBy: nik,
+          },
+        });
+        const targetInfo = targetMap.get(link.targetId)!;
+        const deptId = (await this.departmentOf(link.assigneeNik)) ?? '';
+        await this.writeLog(tx, {
+          actorNik: nik,
+          subjectNik: link.assigneeNik,
+          departmentId: deptId || null,
+          month,
+          entityType: 'entry',
+          entityId: created.id,
+          kpiId: targetInfo.kpiId,
+          action: 'task_kpi_link',
+          summary: `Project Owner memasukkan task "${task.name}" (${task.project.name}) ke jobdesc "${this.jobdescLabel(targetInfo)}"`,
+          before: beforeLinks.find((b) => b.assigneeNik.trim() === link.assigneeNik) ?? null,
+          after: created,
+        });
+      }
+    });
+
+    const ownerName = await this.displayName(nik);
+    for (const link of validLinks) {
+      const deptId = (await this.departmentOf(link.assigneeNik)) ?? '';
+      const targetInfo = targetMap.get(link.targetId)!;
+      void this.notifyUsers(
+        [link.assigneeNik],
+        nik,
+        'Task Project Masuk Daily Task KPI',
+        `${ownerName} memasukkan task "${task.name}" (${task.project.name}) ke jobdesc "${this.jobdescLabel(targetInfo)}"`,
+        deptId ? this.sheetPath(deptId, link.assigneeNik) : '/dashboard/daily-task',
+        'kpi.status',
+      );
+    }
+
+    return this.projectTaskKpiOptions(nik, task.id);
+  }
+
+  async myTasks(actorNik: string) {
+    const nik = this.assertNik(actorNik);
+    const rows = await this.prisma.dT_TASK.findMany({
+      where: {
+        project: { isArchive: false },
+        OR: [
+          { assignees: { some: { nik } } },
+          { createdBy: nik },
+          { project: { createdBy: nik } },
+          { project: { members: { some: { nik } } } },
+        ],
+      },
+      select: {
+        id: true,
+        name: true,
+        dueDate: true,
+        status: true,
+        doneDate: true,
+        id_dt_project: true,
+        project: { select: { id: true, name: true, color: true } },
+        section: { select: { name: true } },
+      },
+      orderBy: [{ dueDate: 'desc' }, { createdAt: 'desc' }],
+      take: 200,
+    });
+    return rows.map((t) => ({
+      id: t.id,
+      name: t.name,
+      dueDate: t.dueDate?.toISOString() ?? null,
+      status: t.status,
+      doneDate: t.doneDate?.toISOString() ?? null,
+      projectId: t.id_dt_project,
+      projectName: t.project?.name ?? '',
+      sectionName: t.section?.name ?? null,
+    }));
+  }
+
   async myProjects(actorNik: string) {
     const nik = this.assertNik(actorNik);
     const rows = await this.prisma.dT_PROJECT.findMany({
@@ -224,28 +534,172 @@ export class DailyTaskKpiService implements OnModuleInit {
     for (const row of reopens) {
       if (!latestReopen.has(row.targetId)) latestReopen.set(row.targetId, row);
     }
-    const byTarget = Object.fromEntries(
-      entries.map((entry) => [
-        entry.targetId,
-        {
-          realisasi: entry.realisasi,
-          submittedAt: entry.submittedAt?.toISOString() ?? null,
-          note: entry.note,
-          workStatus: this.workStatusOf(entry.workStatus),
-          project: entry.project
-            ? { id: entry.project.id, name: entry.project.name, color: entry.project.color ?? null }
-            : null,
-          files: entry.files.map((file) => this.presentFile(file)),
-          checks: entry.checks.map((check) => ({
-            slotKey: check.slotKey,
-            checked: Boolean(check.checked),
-            note: check.note ?? null,
-            checkedAt: check.checkedAt?.toISOString() ?? null,
-            checkedBy: check.checkedBy?.trim() ?? null,
-          })),
+    const allProjectIds = new Set<string>();
+    const allTaskIds = new Set<string>();
+    for (const entry of entries) {
+      if (entry.projectId) allProjectIds.add(entry.projectId);
+      for (const id of this.parseProjectIds(entry.projectIds)) allProjectIds.add(id);
+      for (const ref of this.parseTaskRefs(entry.projectIds)) allTaskIds.add(ref.taskId);
+    }
+    const [projectRows, taskRows] = await Promise.all([
+      allProjectIds.size
+        ? this.prisma.dT_PROJECT.findMany({
+            where: { id: { in: Array.from(allProjectIds) } },
+            select: { id: true, name: true, color: true },
+          })
+        : Promise.resolve([]),
+      allTaskIds.size
+        ? this.prisma.dT_TASK.findMany({
+            where: { id: { in: Array.from(allTaskIds) } },
+            select: {
+              id: true,
+              name: true,
+              dueDate: true,
+              status: true,
+              id_dt_project: true,
+              project: { select: { id: true, name: true } },
+              section: { select: { name: true } },
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+    const ownerLinks = await this.prisma.dT_TASK_KPI_LINK.findMany({
+      where: { assigneeNik: employeeNik, month },
+      include: {
+        task: {
+          select: {
+            id: true,
+            name: true,
+            dueDate: true,
+            status: true,
+            doneDate: true,
+            id_dt_project: true,
+            project: { select: { id: true, name: true } },
+            section: { select: { name: true } },
+          },
         },
-      ]),
+      },
+      orderBy: { linkedAt: 'desc' },
+    });
+    const projectMap = new Map(
+      projectRows.map((p) => [p.id, { id: p.id, name: p.name, color: p.color ?? null }]),
     );
+    const taskMap = new Map(taskRows.map((t) => [t.id, t]));
+    const byTarget: Record<string, any> = Object.fromEntries(
+      entries.map((entry) => {
+        const ids = Array.from(
+          new Set([
+            ...(entry.projectId ? [entry.projectId] : []),
+            ...this.parseProjectIds(entry.projectIds),
+          ]),
+        );
+        const projects = ids
+          .map((id) => projectMap.get(id))
+          .filter((p): p is { id: string; name: string; color: string | null } => Boolean(p));
+        const tasks = this.parseTaskRefs(entry.projectIds)
+          .map((ref) => {
+            const task = taskMap.get(ref.taskId);
+            if (!task) return null;
+            const uploadedAt = ref.attachedAt ?? entry.submittedAt?.toISOString() ?? null;
+            let isLate = false;
+            if (task.dueDate && uploadedAt) {
+              const dueEnd = new Date(task.dueDate);
+              dueEnd.setHours(23, 59, 59, 999);
+              isLate = new Date(uploadedAt).getTime() > dueEnd.getTime();
+            }
+            return {
+              id: task.id,
+              name: task.name,
+              dueDate: task.dueDate?.toISOString() ?? null,
+              projectId: task.id_dt_project,
+              projectName: task.project?.name ?? '',
+              sectionName: task.section?.name ?? null,
+              attachedAt: uploadedAt,
+              isLate,
+              source: 'self' as const,
+              taskStatus: Boolean(task.status),
+              doneDate: null as string | null,
+              note: ref.note ?? null,
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        return [
+          entry.targetId,
+          {
+            realisasi: entry.realisasi,
+            submittedAt: entry.submittedAt?.toISOString() ?? null,
+            note: entry.note,
+            workStatus: this.workStatusOf(entry.workStatus),
+            project: projects[0] ?? null,
+            projects,
+            tasks,
+            files: entry.files.map((file) => this.presentFile(file)),
+            checks: entry.checks.map((check) => ({
+              slotKey: check.slotKey,
+              checked: Boolean(check.checked),
+              note: check.note ?? null,
+              checkedAt: check.checkedAt?.toISOString() ?? null,
+              checkedBy: check.checkedBy?.trim() ?? null,
+            })),
+          },
+        ];
+      }),
+    );
+    for (const link of ownerLinks) {
+      const task = link.task;
+      if (!task) continue;
+      if (!byTarget[link.targetId]) {
+        byTarget[link.targetId] = {
+          realisasi: null,
+          submittedAt: null,
+          note: null,
+          workStatus: 'todo',
+          project: null,
+          projects: [],
+          tasks: [],
+          files: [],
+          checks: [],
+        };
+      }
+      const existingTasks: any[] = byTarget[link.targetId].tasks ?? [];
+      const refTime =
+        task.doneDate?.toISOString() ??
+        byTarget[link.targetId].submittedAt ??
+        new Date().toISOString();
+      let isLate = false;
+      if (task.dueDate) {
+        const dueEnd = new Date(task.dueDate);
+        dueEnd.setHours(23, 59, 59, 999);
+        isLate = new Date(refTime).getTime() > dueEnd.getTime();
+      }
+      const ownerTaskObj = {
+        id: task.id,
+        name: task.name,
+        dueDate: task.dueDate?.toISOString() ?? null,
+        projectId: task.id_dt_project,
+        projectName: task.project?.name ?? '',
+        sectionName: task.section?.name ?? null,
+        attachedAt: link.linkedAt.toISOString(),
+        isLate,
+        source: 'owner' as const,
+        taskStatus: Boolean(task.status),
+        doneDate: task.doneDate?.toISOString() ?? null,
+        note: null as string | null,
+      };
+      const idx = existingTasks.findIndex((t) => t.id === task.id);
+      if (idx >= 0) {
+        const prevNote = existingTasks[idx]?.note ?? null;
+        existingTasks[idx] = {
+          ...existingTasks[idx],
+          ...ownerTaskObj,
+          // Jangan timpa keterangan submit per-ref yang sudah ada.
+          note: prevNote,
+        };
+      } else {
+        existingTasks.unshift(ownerTaskObj);
+      }
+      byTarget[link.targetId].tasks = existingTasks;
+    }
     return {
       kpis,
       entries: byTarget,
@@ -580,10 +1034,13 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (actorNik.trim() !== nik) {
       throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa mengubah status');
     }
-    if (status !== 'todo' && status !== 'doing') {
-      throw new BadRequestException('Status hanya bisa Belum dikerjakan atau Sedang dikerjakan');
+    if (status !== 'todo' && status !== 'doing' && status !== 'done') {
+      throw new BadRequestException(
+        'Status hanya bisa Belum dikerjakan, Sedang dikerjakan, atau Selesai',
+      );
     }
-    const nextStatus: WorkStatus = status === 'doing' ? 'doing' : 'todo';
+    const nextStatus: WorkStatus =
+      status === 'done' ? 'done' : status === 'doing' ? 'doing' : 'todo';
     const target = await this.assertTarget(targetId);
     const reopened = await this.isReopened(targetId, nik, month);
     if (reopened && nextStatus === 'todo') {
@@ -592,15 +1049,31 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (this.isPastDue(this.targetDue(month, target)) && !reopened) {
       throw new BadRequestException('Due date target sudah lewat');
     }
+    if (nextStatus === 'done') {
+      const links = await this.prisma.dT_TASK_KPI_LINK.findMany({
+        where: { targetId, assigneeNik: nik, month },
+        include: { task: { select: { id: true, name: true, status: true } } },
+      });
+      const incomplete = links.filter((link) => !link.task?.status);
+      if (incomplete.length > 0) {
+        const names = incomplete
+          .map((link) => link.task?.name?.trim())
+          .filter(Boolean)
+          .slice(0, 3)
+          .join(', ');
+        throw new BadRequestException(
+          incomplete.length === 1
+            ? `Selesaikan dulu referensi project "${names}" sebelum menandai Selesai`
+            : `Selesaikan dulu semua referensi project (${incomplete.length} belum selesai${names ? `: ${names}` : ''}) sebelum menandai Selesai`,
+        );
+      }
+    }
     const title = await this.kpiTitle(targetId);
     const targetText = await this.targetText(targetId);
     const saved = await this.prisma.$transaction(async (tx) => {
       const before = await tx.dT_KPI_ENTRY.findUnique({
         where: { targetId_nik_month: { targetId, nik, month } },
       });
-      if (before?.workStatus === 'done' && !reopened) {
-        throw new BadRequestException('Target yang sudah selesai tidak bisa diubah statusnya');
-      }
       if ((before?.workStatus ?? 'todo') === nextStatus) return { row: before, changed: false };
       const row = await tx.dT_KPI_ENTRY.upsert({
         where: { targetId_nik_month: { targetId, nik, month } },
@@ -638,6 +1111,243 @@ export class DailyTaskKpiService implements OnModuleInit {
     return { workStatus: this.workStatusOf(saved.row?.workStatus) };
   }
 
+  private parseTaskRefs(
+    raw?: string | null,
+  ): { taskId: string; attachedAt: string | null; note: string | null }[] {
+    if (!raw?.trim()) return [];
+    const text = raw.trim();
+    if (!text.startsWith('[')) return [];
+    try {
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) return [];
+      const out: { taskId: string; attachedAt: string | null; note: string | null }[] = [];
+      const seen = new Set<string>();
+      for (const item of parsed) {
+        if (item && typeof item === 'object' && typeof item.taskId === 'string') {
+          const id = item.taskId.trim();
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            const noteRaw = typeof item.note === 'string' ? item.note.trim() : '';
+            out.push({
+              taskId: id,
+              attachedAt: typeof item.attachedAt === 'string' ? item.attachedAt : null,
+              note: noteRaw ? noteRaw.slice(0, 2000) : null,
+            });
+          }
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private parseProjectIds(raw?: string | null): string[] {
+    if (!raw?.trim()) return [];
+    const text = raw.trim();
+    if (text.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) {
+          return Array.from(
+            new Set(
+              parsed
+                .filter((item) => typeof item === 'string')
+                .map((item) => item.trim())
+                .filter(Boolean),
+            ),
+          );
+        }
+      } catch {
+        return [];
+      }
+    }
+    return Array.from(new Set(text.split(',').map((s) => s.trim()).filter(Boolean)));
+  }
+
+  private serializeRefs(
+    projectIds: string[],
+    taskRefs: { taskId: string; attachedAt: string | null; note?: string | null }[],
+  ): string | null {
+    const items: Array<
+      string | { taskId: string; attachedAt: string | null; note?: string | null }
+    > = [
+      ...Array.from(new Set(projectIds.filter(Boolean))),
+      ...taskRefs.map((ref) => {
+        const note = ref.note?.trim() ? ref.note.trim().slice(0, 2000) : null;
+        return note
+          ? { taskId: ref.taskId, attachedAt: ref.attachedAt, note }
+          : { taskId: ref.taskId, attachedAt: ref.attachedAt };
+      }),
+    ];
+    return items.length ? JSON.stringify(items) : null;
+  }
+
+  private async resolveUserTasks(nik: string, rawIds: string[]) {
+    const clean = Array.from(new Set(rawIds.map((id) => id.trim()).filter(Boolean)));
+    if (!clean.length) return [];
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const uuids = clean.filter((id) => uuidRe.test(id));
+    if (!uuids.length) return [];
+    return this.prisma.dT_TASK.findMany({
+      where: {
+        id: { in: uuids },
+        OR: [
+          { assignees: { some: { nik } } },
+          { createdBy: nik },
+          { project: { createdBy: nik } },
+          { project: { members: { some: { nik } } } },
+        ],
+      },
+      select: { id: true, name: true, dueDate: true, id_dt_project: true },
+    });
+  }
+
+  private async resolveUserProjects(nik: string, rawIds: string[]) {
+    const clean = Array.from(new Set(rawIds.map((id) => id.trim()).filter(Boolean)));
+    if (!clean.length) return [];
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const uuids = clean.filter((id) => uuidRe.test(id));
+    const shorts = clean.filter((id) => !uuidRe.test(id));
+    const found = await this.prisma.dT_PROJECT.findMany({
+      where: {
+        OR: [
+          ...(uuids.length ? [{ id: { in: uuids } }] : []),
+          ...(shorts.length ? [{ shortId: { in: shorts } }] : []),
+        ],
+        AND: [
+          {
+            OR: [
+              { createdBy: nik },
+              { members: { some: { nik } } },
+              { tasks: { some: { assignees: { some: { nik } } } } },
+            ],
+          },
+        ],
+      },
+      select: { id: true, name: true, color: true },
+    });
+    return found.map((p) => ({ id: p.id, name: p.name, color: p.color ?? null }));
+  }
+
+  async markNoTask(
+    actorNik: string,
+    departmentId: string,
+    targetId: string,
+    employeeNik: string,
+    month: string,
+    reason: string,
+  ) {
+    this.assertMonth(month);
+    const nik = this.assertNik(employeeNik);
+    if (actorNik.trim() !== nik) {
+      throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa menandai tidak ada task');
+    }
+    const trimmed = reason?.trim() ?? '';
+    if (!trimmed) throw new BadRequestException('Alasan wajib diisi');
+    const target = await this.assertTarget(targetId);
+    const targetLabel = await this.kpiTitle(targetId);
+    const notifyLabel = await this.targetText(targetId);
+    const saved = await this.prisma.$transaction(async (tx) => {
+      const beforeEntry = await tx.dT_KPI_ENTRY.findUnique({
+        where: { targetId_nik_month: { targetId, nik, month } },
+      });
+      const siblingTargets = await tx.dT_KPI_TARGET.findMany({
+        where: { kpiId: target.kpiId },
+        select: { id: true, text: true, pointWeight: true },
+      });
+      const siblingEntries = await tx.dT_KPI_ENTRY.findMany({
+        where: { targetId: { in: siblingTargets.map((t) => t.id) }, nik, month },
+        select: { targetId: true, realisasi: true },
+      });
+      const realisasiMap = new Map(siblingEntries.map((e) => [e.targetId, e.realisasi]));
+      const activeBefore = siblingTargets.filter((t) => realisasiMap.get(t.id) !== '-');
+      const activeWeightBefore = activeBefore.reduce((sum, t) => sum + (t.pointWeight ?? 0), 0);
+
+      const entry = await tx.dT_KPI_ENTRY.upsert({
+        where: { targetId_nik_month: { targetId, nik, month } },
+        create: {
+          targetId,
+          nik,
+          month,
+          note: trimmed.slice(0, 2000),
+          realisasi: '-',
+          workStatus: 'done',
+          submittedAt: new Date(),
+        },
+        update: {
+          note: trimmed.slice(0, 2000),
+          realisasi: '-',
+          workStatus: 'done',
+          submittedAt: new Date(),
+        },
+      });
+
+      const activeAfter = siblingTargets.filter(
+        (t) => t.id !== targetId && realisasiMap.get(t.id) !== '-',
+      );
+      const activeWeightAfter = activeAfter.reduce((sum, t) => sum + (t.pointWeight ?? 0), 0);
+      const excludedWeight = target.pointWeight ?? 0;
+      const normalizedTargets = activeAfter.map((t) => ({
+        targetId: t.id,
+        text: t.text,
+        originalWeight: t.pointWeight ?? 0,
+        effectiveWeight:
+          activeWeightAfter > 0
+            ? Number((((t.pointWeight ?? 0) / activeWeightAfter) * 100).toFixed(2))
+            : 0,
+      }));
+      const weightNote =
+        activeWeightAfter > 0
+          ? `bobot ${excludedWeight}% dikecualikan & sisa bobot ${activeWeightAfter}% dinormalisasi otomatis ke 100%`
+          : `bobot ${excludedWeight}% dikecualikan (seluruh target KPI tidak berlaku bulan ini)`;
+
+      await this.writeLog(tx, {
+        actorNik,
+        subjectNik: nik,
+        departmentId,
+        month,
+        entityType: 'entry',
+        entityId: entry.id,
+        kpiId: target.kpiId,
+        action: 'no_task',
+        summary: `Tidak ada task bulan ini pada "${targetLabel}" (${weightNote}). Alasan: ${trimmed.slice(0, 180)}`,
+        before: {
+          entry: beforeEntry,
+          activeWeightBefore,
+        },
+        after: {
+          entry,
+          kpiWeightAdjustment: {
+            excludedTargetId: targetId,
+            excludedWeight,
+            activeWeightBefore,
+            activeWeightAfter,
+            normalizedTargets,
+          },
+        },
+      });
+      return entry;
+    });
+    const name = await this.displayName(nik);
+    const supervisors = await this.supervisorsOf(departmentId, nik);
+    void this.notifyUsers(
+      supervisors.map((head) => head.nik),
+      nik,
+      'Tidak Ada Task Bulan Ini',
+      `${name} menandai tidak ada task pada "${notifyLabel}": ${trimmed.slice(0, 160)}`,
+      this.sheetPath(departmentId, nik),
+      'kpi.status',
+      supervisors,
+    );
+    return {
+      workStatus: 'done' as const,
+      realisasi: '-',
+      note: saved.note,
+      submittedAt: saved.submittedAt?.toISOString() ?? null,
+    };
+  }
+
   async submitFiles(
     actorNik: string,
     departmentId: string,
@@ -647,6 +1357,9 @@ export class DailyTaskKpiService implements OnModuleInit {
     note: string,
     files: Express.Multer.File[],
     projectId?: string,
+    projectIdsRaw?: string,
+    taskIdsRaw?: string,
+    slotKey?: string,
   ) {
     this.assertMonth(month);
     const nik = this.assertNik(employeeNik);
@@ -654,29 +1367,26 @@ export class DailyTaskKpiService implements OnModuleInit {
       throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa mengunggah file');
     }
     const trimmed = note?.trim() ?? '';
-    const cleanProjectId = projectId?.trim() || null;
-    if (!trimmed && files.length === 0 && !cleanProjectId) {
-      throw new BadRequestException('Isi keterangan, pilih project, atau lampirkan file');
+    const requestedIds = [
+      ...(projectId?.trim() ? [projectId.trim()] : []),
+      ...this.parseProjectIds(projectIdsRaw),
+    ];
+    const requestedTaskIds = this.parseProjectIds(taskIdsRaw);
+    // Bind file ke referensi project task (UUID) bila ada.
+    const bindSlot =
+      (slotKey?.trim() || requestedTaskIds[0] || '').slice(0, 40) || null;
+    if (!trimmed && files.length === 0 && requestedIds.length === 0 && requestedTaskIds.length === 0) {
+      throw new BadRequestException('Isi keterangan, pilih referensi task/project, atau lampirkan file');
     }
-    let linkedProject: { id: string; name: string; color: string | null } | null = null;
-    if (cleanProjectId) {
-      const isUuid =
-        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanProjectId);
-      const found = await this.prisma.dT_PROJECT.findFirst({
-        where: {
-          ...(isUuid ? { id: cleanProjectId } : { shortId: cleanProjectId }),
-          OR: [
-            { createdBy: nik },
-            { members: { some: { nik } } },
-            { tasks: { some: { assignees: { some: { nik } } } } },
-          ],
-        },
-        select: { id: true, name: true, color: true },
-      });
-      if (!found) {
-        throw new BadRequestException('Project tidak ditemukan atau tidak bisa diakses');
-      }
-      linkedProject = { id: found.id, name: found.name, color: found.color ?? null };
+    const [linkedProjects, linkedTasks] = await Promise.all([
+      this.resolveUserProjects(nik, requestedIds),
+      this.resolveUserTasks(nik, requestedTaskIds),
+    ]);
+    if (requestedIds.length > 0 && linkedProjects.length === 0) {
+      throw new BadRequestException('Project tidak ditemukan atau tidak bisa diakses');
+    }
+    if (requestedTaskIds.length > 0 && linkedTasks.length === 0) {
+      throw new BadRequestException('Task project tidak ditemukan atau tidak bisa diakses');
     }
     const target = await this.assertTarget(targetId);
     if (
@@ -717,25 +1427,88 @@ export class DailyTaskKpiService implements OnModuleInit {
         where: { targetId_nik_month: { targetId, nik, month } },
         include: { files: true },
       });
+      const mergedProjectIds = Array.from(
+        new Set([
+          ...(before?.projectId ? [before.projectId] : []),
+          ...this.parseProjectIds(before?.projectIds),
+          ...linkedProjects.map((p) => p.id),
+        ]),
+      );
+      const existingTaskRefs = this.parseTaskRefs(before?.projectIds);
+      const seenTasks = new Set(existingTaskRefs.map((r) => r.taskId));
+      const nowIso = new Date().toISOString();
+      let mergedTaskRefs = [
+        ...existingTaskRefs,
+        ...linkedTasks
+          .filter((t) => !seenTasks.has(t.id))
+          .map((t) => ({
+            taskId: t.id,
+            attachedAt: nowIso,
+            note: null as string | null,
+          })),
+      ];
+      // Keterangan per referensi project (slot), bukan menimpa entry.note global.
+      if (bindSlot) {
+        const slotNote = trimmed ? trimmed.slice(0, 2000) : null;
+        const idx = mergedTaskRefs.findIndex((r) => r.taskId === bindSlot);
+        if (idx >= 0) {
+          mergedTaskRefs[idx] = {
+            ...mergedTaskRefs[idx],
+            attachedAt: mergedTaskRefs[idx].attachedAt ?? nowIso,
+            ...(slotNote ? { note: slotNote } : {}),
+          };
+        } else {
+          mergedTaskRefs = [
+            ...mergedTaskRefs,
+            {
+              taskId: bindSlot,
+              attachedAt: nowIso,
+              note: slotNote,
+            },
+          ];
+        }
+      }
+      const serialized = this.serializeRefs(mergedProjectIds, mergedTaskRefs);
+      const keepDone = before?.workStatus === 'done';
+      const entryNote = bindSlot ? before?.note ?? null : trimmed || null;
       const entry = await tx.dT_KPI_ENTRY.upsert({
         where: { targetId_nik_month: { targetId, nik, month } },
         create: {
           targetId,
           nik,
           month,
-          note: trimmed || null,
-          projectId: linkedProject?.id ?? null,
-          workStatus: 'done',
+          // Tanpa project-ref: note entry-level. Dengan slot: note ada di task ref JSON.
+          note: bindSlot ? null : entryNote,
+          projectId: mergedProjectIds[0] ?? null,
+          projectIds: serialized,
+          workStatus: 'doing',
         },
         update: {
-          ...(trimmed ? { note: trimmed } : {}),
-          ...(linkedProject ? { projectId: linkedProject.id } : {}),
-          workStatus: 'done',
+          ...(bindSlot
+            ? // Bersihkan note global lama; keterangan sekarang per slot/ref.
+              { note: null }
+            : trimmed
+              ? { note: trimmed.slice(0, 2000) }
+              : {}),
+          ...(serialized
+            ? {
+                projectId: mergedProjectIds[0] ?? null,
+                projectIds: serialized,
+              }
+            : {}),
+          // Submit bukti tidak otomatis menyelesaikan target; user geser status manual.
+          ...(keepDone ? {} : { workStatus: 'doing' }),
         },
       });
       if (uploaded.length) {
         await tx.dT_KPI_ENTRY_FILE.createMany({
-          data: uploaded.map((file) => ({ ...file, entryId: entry.id, uploadedBy: actorNik, kind: 'task' })),
+          data: uploaded.map((file) => ({
+            ...file,
+            entryId: entry.id,
+            uploadedBy: actorNik,
+            kind: 'task',
+            slotKey: bindSlot,
+          })),
         });
       }
       const after = await tx.dT_KPI_ENTRY.findUnique({
@@ -752,8 +1525,8 @@ export class DailyTaskKpiService implements OnModuleInit {
         kpiId: target.kpiId,
         action: 'upload',
         summary: trimmed
-          ? `Selesai "${targetLabel}": ${trimmed}`
-          : `Selesai "${targetLabel}" · unggah ${uploaded.length} file`,
+          ? `Submit bukti "${targetLabel}"${bindSlot ? ' (ref project)' : ''}: ${trimmed}`
+          : `Submit bukti "${targetLabel}"${bindSlot ? ' (ref project)' : ''} · unggah ${uploaded.length} file`,
         before,
         after,
       });
@@ -764,16 +1537,16 @@ export class DailyTaskKpiService implements OnModuleInit {
     void this.notifyUsers(
       supervisors.map((head) => head.nik),
       nik,
-      'Status KPI',
-      `${name} menyelesaikan target "${notifyLabel}"`,
+      'Submit KPI',
+      `${name} mengunggah bukti untuk "${notifyLabel}"`,
       this.sheetPath(departmentId, nik),
       'kpi.status',
       supervisors,
     );
     return {
       note: saved?.note ?? null,
-      workStatus: 'done' as const,
-      project: linkedProject,
+      workStatus: this.workStatusOf(saved?.workStatus),
+      project: linkedProjects[0] ?? null,
       files: (saved?.files ?? []).map((file) => this.presentFile(file)),
     };
   }
@@ -786,40 +1559,86 @@ export class DailyTaskKpiService implements OnModuleInit {
     month: string,
     files: Express.Multer.File[],
     slotKey?: string,
+    projectIdsRaw?: string,
+    taskIdsRaw?: string,
   ) {
     this.assertMonth(month);
     const nik = this.assertNik(employeeNik);
     if (actorNik.trim() !== nik) {
       throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa menambah file');
     }
-    if (!files.length) throw new BadRequestException('Lampirkan file tambahan');
+    const requestedIds = this.parseProjectIds(projectIdsRaw);
+    const requestedTaskIds = this.parseProjectIds(taskIdsRaw);
+    if (!files.length && requestedIds.length === 0 && requestedTaskIds.length === 0) {
+      throw new BadRequestException('Lampirkan file tambahan atau pilih referensi task/project');
+    }
+    const [linkedProjects, linkedTasks] = await Promise.all([
+      this.resolveUserProjects(nik, requestedIds),
+      this.resolveUserTasks(nik, requestedTaskIds),
+    ]);
     const target = await this.assertTarget(targetId);
     const periodic = target.cadence === 'daily' || target.cadence === 'weekly';
-    const cleanSlot = slotKey?.trim() ? slotKey.trim().slice(0, 20) : null;
+    const cleanSlot = slotKey?.trim()
+      ? slotKey.trim().slice(0, 40)
+      : requestedTaskIds[0]?.slice(0, 40) || null;
     let entry = await this.prisma.dT_KPI_ENTRY.findUnique({
       where: { targetId_nik_month: { targetId, nik, month } },
     });
     if (!periodic && entry?.workStatus !== 'done') {
       throw new BadRequestException('File tambahan hanya bisa ditambah setelah target selesai');
     }
+    const mergedProjectIds = Array.from(
+      new Set([
+        ...(entry?.projectId ? [entry.projectId] : []),
+        ...this.parseProjectIds(entry?.projectIds),
+        ...linkedProjects.map((p) => p.id),
+      ]),
+    );
+    const existingTaskRefs = this.parseTaskRefs(entry?.projectIds);
+    const seenTasks = new Set(existingTaskRefs.map((r) => r.taskId));
+    const nowIso = new Date().toISOString();
+    const mergedTaskRefs = [
+      ...existingTaskRefs,
+      ...linkedTasks
+        .filter((t) => !seenTasks.has(t.id))
+        .map((t) => ({ taskId: t.id, attachedAt: nowIso })),
+    ];
+    const serialized = this.serializeRefs(mergedProjectIds, mergedTaskRefs);
     const extraLabel = await this.kpiTitle(targetId);
     const notifyLabel = await this.targetText(targetId);
-    const uploaded = await this.storeUploads(nik, month, files);
+    const uploaded = files.length ? await this.storeUploads(nik, month, files) : [];
     const saved = await this.prisma.$transaction(async (tx) => {
       if (!entry) {
         entry = await tx.dT_KPI_ENTRY.create({
-          data: { targetId, nik, month, workStatus: 'doing' },
+          data: {
+            targetId,
+            nik,
+            month,
+            workStatus: 'doing',
+            projectId: mergedProjectIds[0] ?? null,
+            projectIds: serialized,
+          },
+        });
+      } else if (linkedProjects.length > 0 || linkedTasks.length > 0) {
+        entry = await tx.dT_KPI_ENTRY.update({
+          where: { id: entry.id },
+          data: {
+            projectId: mergedProjectIds[0] ?? null,
+            projectIds: serialized,
+          },
         });
       }
-      await tx.dT_KPI_ENTRY_FILE.createMany({
-        data: uploaded.map((file) => ({
-          ...file,
-          entryId: entry!.id,
-          uploadedBy: actorNik,
-          kind: cleanSlot ? 'task' : 'extra',
-          slotKey: cleanSlot,
-        })),
-      });
+      if (uploaded.length) {
+        await tx.dT_KPI_ENTRY_FILE.createMany({
+          data: uploaded.map((file) => ({
+            ...file,
+            entryId: entry!.id,
+            uploadedBy: actorNik,
+            kind: cleanSlot ? 'task' : 'extra',
+            slotKey: cleanSlot,
+          })),
+        });
+      }
       const after = await tx.dT_KPI_ENTRY.findUnique({
         where: { id: entry.id },
         include: { files: { orderBy: { uploadedAt: 'asc' } } },
@@ -854,6 +1673,186 @@ export class DailyTaskKpiService implements OnModuleInit {
     return { files: (saved?.files ?? []).map((file) => this.presentFile(file)) };
   }
 
+  async updateSubmitNote(
+    actorNik: string,
+    departmentId: string,
+    targetId: string,
+    employeeNik: string,
+    month: string,
+    note: string,
+    slotKey?: string,
+  ) {
+    this.assertMonth(month);
+    const nik = this.assertNik(employeeNik);
+    if (actorNik.trim() !== nik) {
+      throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa mengubah keterangan');
+    }
+    const trimmed = note?.trim() ? note.trim().slice(0, 2000) : null;
+    const bindSlot = slotKey?.trim().slice(0, 40) || null;
+    const target = await this.assertTarget(targetId);
+    const entry = await this.prisma.dT_KPI_ENTRY.findUnique({
+      where: { targetId_nik_month: { targetId, nik, month } },
+    });
+    if (!entry) throw new NotFoundException('Entry KPI tidak ditemukan');
+
+    const targetLabel = await this.kpiTitle(targetId);
+    const saved = await this.prisma.$transaction(async (tx) => {
+      if (bindSlot) {
+        const projectIds = this.parseProjectIds(entry.projectIds);
+        let taskRefs = this.parseTaskRefs(entry.projectIds);
+        const idx = taskRefs.findIndex((ref) => ref.taskId === bindSlot);
+        const nowIso = new Date().toISOString();
+        if (idx >= 0) {
+          taskRefs[idx] = { ...taskRefs[idx], note: trimmed };
+        } else {
+          taskRefs = [
+            ...taskRefs,
+            { taskId: bindSlot, attachedAt: nowIso, note: trimmed },
+          ];
+        }
+        await tx.dT_KPI_ENTRY.update({
+          where: { id: entry.id },
+          data: {
+            note: null,
+            projectIds: this.serializeRefs(projectIds, taskRefs),
+          },
+        });
+      } else {
+        await tx.dT_KPI_ENTRY.update({
+          where: { id: entry.id },
+          data: { note: trimmed },
+        });
+      }
+      const after = await tx.dT_KPI_ENTRY.findUnique({ where: { id: entry.id } });
+      await this.writeLog(tx, {
+        actorNik,
+        subjectNik: nik,
+        departmentId,
+        month,
+        entityType: 'entry',
+        entityId: entry.id,
+        kpiId: target.kpiId,
+        action: 'note',
+        summary: trimmed
+          ? `Ubah keterangan "${targetLabel}"${bindSlot ? ' (ref project)' : ''}: ${trimmed}`
+          : `Hapus keterangan "${targetLabel}"${bindSlot ? ' (ref project)' : ''}`,
+        before: { note: entry.note, slotKey: bindSlot },
+        after,
+      });
+      return after;
+    });
+
+    return {
+      note: saved?.note ?? null,
+      slotKey: bindSlot,
+      slotNote: trimmed,
+    };
+  }
+
+  async deleteEntryFile(
+    actorNik: string,
+    departmentId: string,
+    targetId: string,
+    fileId: string,
+    employeeNik: string,
+    month: string,
+  ) {
+    this.assertMonth(month);
+    const nik = this.assertNik(employeeNik);
+    if (actorNik.trim() !== nik) {
+      throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa menghapus file');
+    }
+    const cleanFileId = fileId?.trim();
+    if (!cleanFileId) throw new BadRequestException('File tidak valid');
+    const target = await this.assertTarget(targetId);
+    const entry = await this.prisma.dT_KPI_ENTRY.findUnique({
+      where: { targetId_nik_month: { targetId, nik, month } },
+      include: { files: true },
+    });
+    if (!entry) throw new NotFoundException('Entry KPI tidak ditemukan');
+    const file = entry.files.find((item) => item.id === cleanFileId);
+    if (!file) throw new NotFoundException('File tidak ditemukan');
+
+    try {
+      await this.storage.deleteFile(file.url);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Dropbox delete skipped for ${file.id}: ${message}`);
+    }
+
+    const targetLabel = await this.kpiTitle(targetId);
+    const slotKey = file.slotKey?.trim() || null;
+    const saved = await this.prisma.$transaction(async (tx) => {
+      await tx.dT_KPI_ENTRY_FILE.delete({ where: { id: file.id } });
+      const remainingFiles = await tx.dT_KPI_ENTRY_FILE.findMany({
+        where: { entryId: entry.id },
+        select: { id: true, slotKey: true },
+      });
+      const remaining = remainingFiles.length;
+      const slotStillHasFiles = slotKey
+        ? remainingFiles.some((row) => row.slotKey === slotKey)
+        : false;
+
+      const projectIds = this.parseProjectIds(entry.projectIds);
+      let taskRefs = this.parseTaskRefs(entry.projectIds);
+      let clearedSlotNote: string | null = null;
+      if (slotKey && !slotStillHasFiles) {
+        const idx = taskRefs.findIndex((ref) => ref.taskId === slotKey);
+        if (idx >= 0 && taskRefs[idx].note) {
+          clearedSlotNote = taskRefs[idx].note;
+          taskRefs[idx] = { ...taskRefs[idx], note: null };
+        }
+      }
+
+      const clearEntryNote = remaining === 0 && Boolean(entry.note);
+      const nextProjectIds =
+        slotKey && clearedSlotNote !== null
+          ? this.serializeRefs(projectIds, taskRefs)
+          : undefined;
+
+      if (clearEntryNote || nextProjectIds !== undefined) {
+        await tx.dT_KPI_ENTRY.update({
+          where: { id: entry.id },
+          data: {
+            ...(clearEntryNote ? { note: null } : {}),
+            ...(nextProjectIds !== undefined ? { projectIds: nextProjectIds } : {}),
+          },
+        });
+      }
+
+      const after = await tx.dT_KPI_ENTRY.findUnique({
+        where: { id: entry.id },
+        include: { files: { orderBy: { uploadedAt: 'asc' } } },
+      });
+      await this.writeLog(tx, {
+        actorNik,
+        subjectNik: nik,
+        departmentId,
+        month,
+        entityType: 'file',
+        entityId: entry.id,
+        kpiId: target.kpiId,
+        action: 'delete',
+        summary:
+          clearEntryNote || clearedSlotNote
+            ? `Hapus file "${file.filename}" + keterangan dari "${targetLabel}"`
+            : `Hapus file "${file.filename}" dari "${targetLabel}"`,
+        before: {
+          file: this.presentFile(file),
+          ...(clearEntryNote ? { note: entry.note } : {}),
+          ...(clearedSlotNote ? { slotNote: clearedSlotNote, slotKey } : {}),
+        },
+        after,
+      });
+      return after;
+    });
+
+    return {
+      note: saved?.note ?? null,
+      files: (saved?.files ?? []).map((row) => this.presentFile(row)),
+    };
+  }
+
   private periodicSlotCount(cadence: string, month: string) {
     if (cadence === 'weekly') return 4;
     const [yearText, monthText] = month.split('-');
@@ -883,7 +1882,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (actorNik.trim() !== nik) {
       throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa mencentang ceklist');
     }
-    const cleanSlot = slotKey?.trim().slice(0, 20);
+    const cleanSlot = slotKey?.trim().slice(0, 40);
     if (!cleanSlot) throw new BadRequestException('Slot ceklist wajib diisi');
     const target = await this.assertTarget(targetId);
     if (target.cadence !== 'daily' && target.cadence !== 'weekly') {

@@ -2483,11 +2483,20 @@ export class MailboxService {
     passwordIv: string;
     passwordTag: string;
   }): Promise<string> {
-    const password = this.crypto.decrypt({
-      cipher: cred.passwordCipher,
-      iv: cred.passwordIv,
-      tag: cred.passwordTag,
-    });
+    let password: string;
+    try {
+      password = this.crypto.decrypt({
+        cipher: cred.passwordCipher,
+        iv: cred.passwordIv,
+        tag: cred.passwordTag,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Zimbra decrypt failed for ${cred.zimbraEmail}: ${msg}`);
+      throw new BadRequestException(
+        'Kredensial Zimbra rusak atau kunci enkripsi berubah. Hubungkan ulang akun email di Pengaturan.',
+      );
+    }
     const { authToken, lifetimeMs } = await this.zimbra.auth(cred.zimbraEmail, password);
     const expires = new Date(Date.now() + Math.max(lifetimeMs - 60_000, 5 * 60_000));
     const data: {

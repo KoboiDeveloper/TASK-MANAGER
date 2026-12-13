@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpStatus,
   Param,
@@ -37,6 +38,48 @@ export class DailyTaskController {
     try {
       const data = await this.kpiService.access(this.actor(request));
       return new CommonResponse('Daily task access', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Get('project-tasks/:taskId/kpi-options')
+  async projectTaskKpiOptions(@Req() request: AuthRequest, @Param('taskId') taskId: string) {
+    try {
+      const data = await this.kpiService.projectTaskKpiOptions(this.actor(request), taskId);
+      return new CommonResponse('Opsi KPI task project', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Put('project-tasks/:taskId/kpi-link')
+  async saveProjectTaskKpiLink(
+    @Req() request: AuthRequest,
+    @Param('taskId') taskId: string,
+    @Body()
+    body: {
+      decision: 'INCLUDE' | 'EXCLUDE';
+      links?: Array<{ assigneeNik: string; targetId: string }>;
+    },
+  ) {
+    try {
+      const data = await this.kpiService.saveProjectTaskKpiLink(
+        this.actor(request),
+        taskId,
+        body,
+      );
+      return new CommonResponse('Status KPI task project diperbarui', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Get('my-tasks')
+  async myTasks(@Req() request: AuthRequest) {
+    try {
+      const data = await this.kpiService.myTasks(this.actor(request));
+      return new CommonResponse('Daftar task project', HttpStatus.OK, data);
     } catch (error) {
       return handleException(error);
     }
@@ -280,6 +323,27 @@ export class DailyTaskController {
     }
   }
 
+  @Post('targets/:targetId/no-task')
+  async noTask(
+    @Req() request: AuthRequest,
+    @Param('targetId') targetId: string,
+    @Body() body: { departmentId: string; nik: string; month: string; reason: string },
+  ) {
+    try {
+      const data = await this.kpiService.markNoTask(
+        this.actor(request),
+        body.departmentId,
+        targetId,
+        body.nik,
+        body.month,
+        body.reason,
+      );
+      return new CommonResponse('Ditandai tidak ada task bulan ini', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
   @Post('targets/:targetId/files/extra')
   @UseInterceptors(
     FileFieldsInterceptor([{ name: 'files', maxCount: 10 }], {
@@ -290,7 +354,15 @@ export class DailyTaskController {
   async extraFiles(
     @Req() request: AuthRequest,
     @Param('targetId') targetId: string,
-    @Body() body: { departmentId: string; nik: string; month: string; slotKey?: string },
+    @Body()
+    body: {
+      departmentId: string;
+      nik: string;
+      month: string;
+      slotKey?: string;
+      projectIds?: string;
+      taskIds?: string;
+    },
     @UploadedFiles() uploaded?: { files?: Express.Multer.File[] },
   ) {
     try {
@@ -302,6 +374,8 @@ export class DailyTaskController {
         body.month,
         uploaded?.files ?? [],
         body.slotKey,
+        body.projectIds,
+        body.taskIds,
       );
       return new CommonResponse('File tambahan disimpan', HttpStatus.OK, data);
     } catch (error) {
@@ -356,6 +430,59 @@ export class DailyTaskController {
     }
   }
 
+  @Patch('targets/:targetId/note')
+  async updateNote(
+    @Req() request: AuthRequest,
+    @Param('targetId') targetId: string,
+    @Body()
+    body: {
+      departmentId: string;
+      nik: string;
+      month: string;
+      note?: string;
+      slotKey?: string;
+    },
+  ) {
+    try {
+      const data = await this.kpiService.updateSubmitNote(
+        this.actor(request),
+        body.departmentId,
+        targetId,
+        body.nik,
+        body.month,
+        body.note ?? '',
+        body.slotKey,
+      );
+      return new CommonResponse('Keterangan disimpan', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Delete('targets/:targetId/files/:fileId')
+  async deleteFile(
+    @Req() request: AuthRequest,
+    @Param('targetId') targetId: string,
+    @Param('fileId') fileId: string,
+    @Query('departmentId') departmentId: string,
+    @Query('nik') nik: string,
+    @Query('month') month: string,
+  ) {
+    try {
+      const data = await this.kpiService.deleteEntryFile(
+        this.actor(request),
+        departmentId,
+        targetId,
+        fileId,
+        nik,
+        month,
+      );
+      return new CommonResponse('File dihapus', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
   @Post('targets/:targetId/files')
   @UseInterceptors(
     FileFieldsInterceptor([{ name: 'files', maxCount: 10 }], {
@@ -366,7 +493,17 @@ export class DailyTaskController {
   async files(
     @Req() request: AuthRequest,
     @Param('targetId') targetId: string,
-    @Body() body: { departmentId: string; nik: string; month: string; note?: string; projectId?: string },
+    @Body()
+    body: {
+      departmentId: string;
+      nik: string;
+      month: string;
+      note?: string;
+      projectId?: string;
+      projectIds?: string;
+      taskIds?: string;
+      slotKey?: string;
+    },
     @UploadedFiles() uploaded?: { files?: Express.Multer.File[] },
   ) {
     try {
@@ -379,6 +516,9 @@ export class DailyTaskController {
         body.note ?? '',
         uploaded?.files ?? [],
         body.projectId,
+        body.projectIds,
+        body.taskIds,
+        body.slotKey,
       );
       return new CommonResponse('Task disimpan', HttpStatus.OK, data);
     } catch (error) {

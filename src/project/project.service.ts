@@ -513,6 +513,7 @@ export class ProjectService {
         name: true,
         status: true,
         dueDate: true,
+        kpiDecision: true,
         id_dt_project: true,
         createdBy: true,
         project: { select: { shortId: true } },
@@ -546,8 +547,30 @@ export class ProjectService {
         const d = new Date(dto.dueDate);
         if (isNaN(d.getTime()))
           throw new BadRequestException('Invalid dueDate (must be ISO string)');
+        if (exists.kpiDecision === 'INCLUDE') {
+          const dueWib = new Date(d.getTime() + 7 * 3600 * 1000);
+          const nowWib = new Date(Date.now() + 7 * 3600 * 1000);
+          const dueKey =
+            dueWib.getUTCFullYear() * 10000 +
+            (dueWib.getUTCMonth() + 1) * 100 +
+            dueWib.getUTCDate();
+          const todayKey =
+            nowWib.getUTCFullYear() * 10000 +
+            (nowWib.getUTCMonth() + 1) * 100 +
+            nowWib.getUTCDate();
+          if (dueKey < todayKey) {
+            throw new BadRequestException(
+              'Tenggat task yang sudah masuk KPI tidak boleh diubah ke tanggal sebelum hari ini',
+            );
+          }
+        }
         patch.dueDate = d;
       } else {
+        if (exists.kpiDecision === 'INCLUDE') {
+          throw new BadRequestException(
+            'Tenggat wajib diisi karena task sudah masuk Daily Task KPI',
+          );
+        }
         patch.dueDate = null;
       }
     }
@@ -704,6 +727,14 @@ export class ProjectService {
       if (dto.dueDate !== undefined) {
         const prevDue = exists.dueDate?.getTime() ?? null;
         const nextDue = updated.dueDate?.getTime() ?? null;
+        if (prevDue !== nextDue && updated.dueDate && exists.kpiDecision === 'INCLUDE') {
+          const wib = new Date(updated.dueDate.getTime() + 7 * 3600 * 1000);
+          const nextMonth = `${wib.getUTCFullYear()}-${String(wib.getUTCMonth() + 1).padStart(2, '0')}`;
+          await this.prismaService.dT_TASK_KPI_LINK.updateMany({
+            where: { taskId: updated.id },
+            data: { month: nextMonth },
+          });
+        }
         if (prevDue !== nextDue) {
           const assigneeNiks = (updated.assignees ?? []).map((a) => a.nik);
           this.pushService.notifyUsers(
@@ -2571,6 +2602,7 @@ export class ProjectService {
       createdAt: true,
       id_dt_view: true,
       customFields: true,
+      kpiDecision: true,
       view: {
         select: {
           id: true,

@@ -44,16 +44,25 @@ export class MailboxCryptoService implements OnModuleInit {
   }
 
   decrypt(secret: EncryptedSecret): string {
-    const decipher = createDecipheriv(
-      'aes-256-gcm',
-      this.requireKey(),
-      Buffer.from(secret.iv, 'hex'),
-    );
-    decipher.setAuthTag(Buffer.from(secret.tag, 'hex'));
-    const dec = Buffer.concat([
-      decipher.update(Buffer.from(secret.cipher, 'base64')),
-      decipher.final(),
-    ]);
-    return dec.toString('utf8');
+    try {
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        this.requireKey(),
+        Buffer.from(secret.iv, 'hex'),
+      );
+      decipher.setAuthTag(Buffer.from(secret.tag, 'hex'));
+      const dec = Buffer.concat([
+        decipher.update(Buffer.from(secret.cipher, 'base64')),
+        decipher.final(),
+      ]);
+      return dec.toString('utf8');
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Mailbox decrypt failed: ${msg}`);
+      // Jangan bubuhkan pesan crypto mentah ke client (spam toast di dashboard).
+      throw new Error(
+        'Kredensial mailbox/calendar tidak bisa dibuka. Hubungkan ulang akun email atau Google Calendar.',
+      );
+    }
   }
 }

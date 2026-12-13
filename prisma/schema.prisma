@@ -290,6 +290,7 @@ model DT_TASK {
   rank String? @db.VarChar(16)
   shortId String? @unique @db.VarChar(12)
   customFields String? @db.NVarChar(Max)
+  kpiDecision String @default("UNSET") @db.VarChar(16)
 
   project     DT_PROJECT           @relation(fields: [id_dt_project], references: [id], onDelete: NoAction, onUpdate: NoAction)
   creator     DT_USER              @relation("CreatedTasks", fields: [createdBy], references: [nik], onDelete: NoAction, onUpdate: NoAction)
@@ -301,6 +302,7 @@ model DT_TASK {
   logs        LOG_ACTIVITY[]
   chatPinned  DT_CHAT_PINNED_TASK[]
   comments    DT_TASK_COMMENT[]
+  kpiLinks    DT_TASK_KPI_LINK[]
 
   @@index([id_dt_project])
   @@index([id_dt_section])
@@ -748,9 +750,26 @@ model DT_KPI_TARGET {
   method      DT_KPI_METHOD? @relation(fields: [methodId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   entries     DT_KPI_ENTRY[]
   reopens     DT_KPI_REOPEN[]
+  taskLinks   DT_TASK_KPI_LINK[]
 
   @@index([kpiId])
   @@index([methodId])
+}
+
+model DT_TASK_KPI_LINK {
+  id          String        @id @default(uuid()) @db.UniqueIdentifier
+  taskId      String        @db.UniqueIdentifier
+  assigneeNik String        @db.Char(8)
+  targetId    String        @db.UniqueIdentifier
+  month       String        @db.Char(7)
+  linkedBy    String        @db.Char(8)
+  linkedAt    DateTime      @default(now())
+  task        DT_TASK       @relation(fields: [taskId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  target      DT_KPI_TARGET @relation(fields: [targetId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([taskId, assigneeNik])
+  @@index([assigneeNik, month])
+  @@index([targetId])
 }
 
 model DT_KPI_ENTRY {
@@ -763,6 +782,7 @@ model DT_KPI_ENTRY {
   workStatus  String              @default("todo") @db.VarChar(20)
   submittedAt DateTime?
   projectId   String?             @db.UniqueIdentifier
+  projectIds  String?             @db.NVarChar(Max)
   target      DT_KPI_TARGET        @relation(fields: [targetId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   project     DT_PROJECT?          @relation(fields: [projectId], references: [id], onDelete: SetNull, onUpdate: NoAction)
   files       DT_KPI_ENTRY_FILE[]
@@ -794,7 +814,7 @@ model DT_KPI_ENTRY_FILE {
   mimeType   String       @db.VarChar(100)
   bytes      Int
   kind       String       @default("task") @db.VarChar(20)
-  slotKey    String?      @db.VarChar(20)
+  slotKey    String?      @db.VarChar(40)
   uploadedBy String       @db.Char(8)
   uploadedAt DateTime     @default(now())
   entry      DT_KPI_ENTRY @relation(fields: [entryId], references: [id], onDelete: Cascade, onUpdate: NoAction)
