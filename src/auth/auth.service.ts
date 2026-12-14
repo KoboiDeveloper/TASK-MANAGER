@@ -639,7 +639,12 @@ export class AuthService implements IAuthService {
       await tx.lOG_FORGOT_PASSWORD.update({ where: { otp }, data: { used: true } });
       return tx.dT_USER.update({
         where: { nik },
-        data: { email: user.pendingEmail, pendingEmail: null },
+        data: {
+          email: user.pendingEmail,
+          pendingEmail: null,
+          // Setelah email terverifikasi, wajib set password baru.
+          mustChangePassword: true,
+        },
       });
     });
 
