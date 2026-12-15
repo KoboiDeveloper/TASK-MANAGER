@@ -147,6 +147,7 @@ model DT_PROJECT {
   galleryItems DT_PROJECT_GALLERY_ITEM[]
   galleryFiles DT_PROJECT_GALLERY_FILE[]
   kpiEntries   DT_KPI_ENTRY[]
+  whiteboards  DT_WHITEBOARD[]
 }
 
 /// ================================
@@ -240,8 +241,24 @@ model DT_VIEWS {
   settings  String?    @db.NVarChar(Max)
 
   // Relasi
-  project DT_PROJECT @relation(fields: [projectId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  tasks   DT_TASK[]
+  project    DT_PROJECT    @relation(fields: [projectId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  tasks      DT_TASK[]
+  whiteboard DT_WHITEBOARD?
+
+  @@index([projectId])
+}
+
+/// Shared whiteboard canvas per project view (JSON objects blob, LWW sync).
+model DT_WHITEBOARD {
+  viewId    String   @id @db.UniqueIdentifier
+  projectId String   @db.UniqueIdentifier
+  objects   String   @default("[]") @db.NVarChar(Max)
+  version   Int      @default(1)
+  updatedBy String?  @db.Char(8)
+  updatedAt DateTime @updatedAt
+
+  view    DT_VIEWS   @relation(fields: [viewId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  project DT_PROJECT @relation(fields: [projectId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([projectId])
 }

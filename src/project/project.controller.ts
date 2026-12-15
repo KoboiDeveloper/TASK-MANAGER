@@ -916,6 +916,47 @@ export class ProjectController {
     }
   }
 
+  // =========================================================
+  // 🔹 WHITEBOARD
+  // =========================================================
+
+  @Get(':projectId/whiteboard/:viewId')
+  @UseGuards(ProjectMemberGuard)
+  async getWhiteboard(
+    @Param('projectId') projectId: string,
+    @Param('viewId') viewId: string,
+  ) {
+    try {
+      const data = await this.projectService.getWhiteboard(projectId, viewId);
+      return new CommonResponse('Get whiteboard success', HttpStatus.OK, data);
+    } catch ({ message }) {
+      return handleException(message as string);
+    }
+  }
+
+  @Put(':projectId/whiteboard/:viewId')
+  @UseGuards(ProjectMemberGuard)
+  @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
+  async saveWhiteboard(
+    @Param('projectId') projectId: string,
+    @Param('viewId') viewId: string,
+    @Req() request: Request,
+    @Body() body: { objects?: unknown[] },
+  ) {
+    try {
+      const user = request['user'] as AuthUser;
+      const data = await this.projectService.saveWhiteboard(
+        projectId,
+        viewId,
+        user.nik,
+        Array.isArray(body?.objects) ? body.objects : [],
+      );
+      return new CommonResponse('Whiteboard saved', HttpStatus.OK, data);
+    } catch ({ message }) {
+      return handleException(message as string);
+    }
+  }
+
   @Post('cron/trigger-daily-digest')
   async triggerDailyDigest() {
     try {

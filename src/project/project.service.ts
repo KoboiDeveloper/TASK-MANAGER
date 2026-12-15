@@ -2515,6 +2515,7 @@ export class ProjectService {
     doneDate?: Date | string | null;
     createdAt?: Date | string | null;
     id_dt_view?: string | null;
+    kpiDecision?: string | null;
     view?: { id: string; shortId?: string | null; name: string; type: string } | null;
     assignees: { user: { nik: string; nama: string; photo?: string | null } }[];
     creator: { nik?: string; nama: string; photo?: string | null } | null;
@@ -2530,6 +2531,11 @@ export class ProjectService {
   }): TaskNonSection {
     const taskSlug = t.shortId || t.id;
     const viewSlug = t.view?.shortId || t.view?.id || t.id_dt_view || null;
+    const rawKpi = t.kpiDecision || 'UNSET'
+    const kpiDecision =
+      rawKpi === 'INCLUDE' || rawKpi === 'EXCLUDE' || rawKpi === 'UNSET'
+        ? rawKpi
+        : 'UNSET'
     return {
       id: taskSlug,
       guid: t.id,
@@ -2541,6 +2547,7 @@ export class ProjectService {
       doneDate: t.doneDate ?? null,
       createdAt: t.createdAt ?? null,
       id_dt_view: viewSlug,
+      kpiDecision,
       view: t.view
         ? {
             id: t.view.shortId || t.view.id,
@@ -3430,6 +3437,121 @@ export class ProjectService {
       message: 'View deleted successfully',
       fallbackViewId: fallbackView?.shortId || fallbackView?.id,
     };
+  }
+
+  // =========================================================
+  // 🔹 WHITEBOARD (shared canvas per view)
+  // =========================================================
+
+  private whiteboardTableReady = false;
+
+  private async ensureWhiteboardTable() {
+    if (this.whiteboardTableReady) return;
+    await this.prismaService.$executeRawUnsafe(`
+      IF OBJECT_ID(N'dbo.DT_WHITEBOARD', N'U') IS NULL
+      BEGIN
+        CREATE TABLE dbo.DT_WHITEBOARD (
+          viewId UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_DT_WHITEBOARD PRIMARY KEY,
+          projectId UNIQUEIDENTIFIER NOT NULL,
+          objects NVARCHAR(MAX) NOT NULL CONSTRAINT DF_DT_WHITEBOARD_objects DEFAULT N'[]',
+          version INT NOT NULL CONSTRAINT DF_DT_WHITEBOARD_version DEFAULT 1,
+          updatedBy CHAR(8) NULL,
+          updatedAt DATETIME2 NOT NULL CONSTRAINT DF_DT_WHITEBOARD_updatedAt DEFAULT SYSUTCDATETIME(),
+          CONSTRAINT FK_DT_WHITEBOARD_view FOREIGN KEY (viewId) REFERENCES dbo.DT_VIEWS(id) ON DELETE CASCADE,
+          CONSTRAINT FK_DT_WHITEBOARD_project FOREIGN KEY (projectId) REFERENCES dbo.DT_PROJECT(id)
+        );
+        CREATE INDEX IX_DT_WHITEBOARD_projectId ON dbo.DT_WHITEBOARD(projectId);
+      END
+    `);
+    this.whiteboardTableReady = true;
+  }
+
+  private parseWhiteboardObjects(raw: string | null | undefined): unknown[] {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getWhiteboard(projectId: string, viewId: string) {
+    await this.ensureWhiteboardTable();
+    const pid = (await this.resolveProjectId(projectId)) || this.normalizeGuid(projectId);
+    if (!pid) throw new BadRequestException('Invalid projectId');
+    const vid = (await this.resolveViewId(viewId, pid)) || this.normalizeGuid(viewId);
+    if (!vid) throw new NotFoundException(`View ${viewId} not found`);
+
+    const view = await this.prismaService.dT_VIEWS.findFirst({
+      where: { id: vid, projectId: pid },
+      select: { id: true, shortId: true },
+    });
+    if (!view) throw new NotFoundException(`View ${viewId} not found in project`);
+
+    const row = await this.prismaService.dT_WHITEBOARD.findUnique({ where: { viewId: vid } });
+    return {
+      viewId: view.shortId || view.id,
+      resolvedViewId: view.id,
+      objects: this.parseWhiteboardObjects(row?.objects),
+      version: row?.version ?? 0,
+      updatedBy: row?.updatedBy ?? null,
+      updatedAt: row?.updatedAt?.toISOString() ?? null,
+    };
+  }
+
+  async saveWhiteboard(projectId: string, viewId: string, nik: string, objects: unknown[]) {
+    await this.ensureWhiteboardTable();
+    const pid = (await this.resolveProjectId(projectId)) || this.normalizeGuid(projectId);
+    if (!pid) throw new BadRequestException('Invalid projectId');
+    const vid = (await this.resolveViewId(viewId, pid)) || this.normalizeGuid(viewId);
+    if (!vid) throw new NotFoundException(`View ${viewId} not found`);
+
+    const view = await this.prismaService.dT_VIEWS.findFirst({
+      where: { id: vid, projectId: pid },
+      select: { id: true, shortId: true },
+    });
+    if (!view) throw new NotFoundException(`View ${viewId} not found in project`);
+
+    if (!Array.isArray(objects)) {
+      throw new BadRequestException('objects must be an array');
+    }
+
+    const payload = JSON.stringify(objects);
+    const existing = await this.prismaService.dT_WHITEBOARD.findUnique({
+      where: { viewId: vid },
+      select: { version: true },
+    });
+    const nextVersion = (existing?.version ?? 0) + 1;
+    const actor = (nik || '').trim().slice(0, 8) || null;
+
+    const row = await this.prismaService.dT_WHITEBOARD.upsert({
+      where: { viewId: vid },
+      create: {
+        viewId: vid,
+        projectId: pid,
+        objects: payload,
+        version: nextVersion,
+        updatedBy: actor,
+      },
+      update: {
+        objects: payload,
+        version: nextVersion,
+        updatedBy: actor,
+      },
+    });
+
+    const result = {
+      viewId: view.shortId || view.id,
+      resolvedViewId: view.id,
+      objects,
+      version: row.version,
+      updatedBy: row.updatedBy,
+      updatedAt: row.updatedAt.toISOString(),
+    };
+
+    this.projectGateway.broadcastToProject(pid, 'whiteboard:updated', result);
+    return result;
   }
 
   private async ensureProjectExists(projectId: string): Promise<ProjectDetail> {

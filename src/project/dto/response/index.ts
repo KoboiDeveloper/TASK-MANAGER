@@ -140,6 +140,7 @@ export type TaskNonSection = {
   creator: { nik?: string; nama: string; photo?: string | null };
   subTask: SubTask[];
   customFields?: string | null;
+  kpiDecision?: 'UNSET' | 'INCLUDE' | 'EXCLUDE';
 };
 export type SectionGroup = {
   id: string;

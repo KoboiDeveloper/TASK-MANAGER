@@ -215,11 +215,7 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   ) {
     const user = (await this.authenticateClient(client)) || client.data?.user;
     if (!user || !body?.roomId) return;
-    client.to(`chat:${body.roomId}`).emit('typing', {
-      roomId: body.roomId,
-      nik: user.nik,
-      isTyping: true,
-    });
+    await this.broadcastTyping(user.nik, body.roomId, true);
   }
 
   @SubscribeMessage('typing:stop')
@@ -229,10 +225,23 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   ) {
     const user = (await this.authenticateClient(client)) || client.data?.user;
     if (!user || !body?.roomId) return;
-    client.to(`chat:${body.roomId}`).emit('typing', {
-      roomId: body.roomId,
-      nik: user.nik,
-      isTyping: false,
+    await this.broadcastTyping(user.nik, body.roomId, false);
+  }
+
+  /** Emit to every member's user room so sidebar list updates even if they aren't in chat:roomId. */
+  private async broadcastTyping(nik: string, roomId: string, isTyping: boolean) {
+    const me = nik.trim();
+    const members = await this.prismaService.dT_CHAT_MEMBER.findMany({
+      where: { roomId },
+      select: { nik: true },
     });
+    if (!members.some((m) => m.nik.trim() === me)) return;
+
+    const payload = { roomId, nik: me, isTyping };
+    for (const m of members) {
+      const target = m.nik.trim();
+      if (!target || target === me) continue;
+      this.server.to(`user:${target}`).emit('typing', payload);
+    }
   }
 }

@@ -190,6 +190,73 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
     }
   }
 
+  @SubscribeMessage('whiteboard:sync')
+  async handleWhiteboardSync(
+    @ConnectedSocket() client: Socket,
+    @MessageBody()
+    body: { projectId?: string; viewId?: string; objects?: unknown[] },
+  ) {
+    const user = (await this.authenticateClient(client)) || client.data?.user;
+    if (!user || !body?.projectId || !body?.viewId) return;
+    if (!Array.isArray(body.objects)) return;
+
+    await this.broadcastToProject(
+      body.projectId,
+      'whiteboard:sync',
+      {
+        viewId: body.viewId,
+        objects: body.objects,
+        updatedBy: user.nik,
+      },
+      client.id,
+      { silent: true },
+    );
+  }
+
+  @SubscribeMessage('whiteboard:cursor')
+  async handleWhiteboardCursor(
+    @ConnectedSocket() client: Socket,
+    @MessageBody()
+    body: { projectId?: string; viewId?: string; x?: number; y?: number; color?: string },
+  ) {
+    const user = (await this.authenticateClient(client)) || client.data?.user;
+    if (!user || !body?.projectId || !body?.viewId) return;
+    if (typeof body.x !== 'number' || typeof body.y !== 'number') return;
+    if (!Number.isFinite(body.x) || !Number.isFinite(body.y)) return;
+
+    await this.broadcastToProject(
+      body.projectId,
+      'whiteboard:cursor',
+      {
+        viewId: body.viewId,
+        nik: user.nik,
+        nama: user.nama,
+        x: body.x,
+        y: body.y,
+        color: typeof body.color === 'string' ? body.color : undefined,
+      },
+      client.id,
+      { silent: true },
+    );
+  }
+
+  @SubscribeMessage('whiteboard:cursor-leave')
+  async handleWhiteboardCursorLeave(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() body: { projectId?: string; viewId?: string },
+  ) {
+    const user = (await this.authenticateClient(client)) || client.data?.user;
+    if (!user || !body?.projectId || !body?.viewId) return;
+
+    await this.broadcastToProject(
+      body.projectId,
+      'whiteboard:cursor-leave',
+      { viewId: body.viewId, nik: user.nik },
+      client.id,
+      { silent: true },
+    );
+  }
+
   @SubscribeMessage('project:leave')
   async handleLeaveProject(@ConnectedSocket() client: Socket, @MessageBody() projectId: string) {
     if (!projectId) return;
@@ -236,6 +303,7 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
     event: string,
     payload: any,
     excludeSocketId?: string,
+    opts?: { silent?: boolean },
   ) {
     if (!projectId) return;
 
@@ -265,7 +333,9 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
       }
     }
 
-    this.logger.log(`📢 Broadcasting [${event}] to rooms: ${aliases.join(', ')}`);
+    if (!opts?.silent) {
+      this.logger.log(`📢 Broadcasting [${event}] to rooms: ${aliases.join(', ')}`);
+    }
 
     for (const room of aliases) {
       if (excludeSocketId) {
