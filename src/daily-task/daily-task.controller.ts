@@ -106,7 +106,10 @@ export class DailyTaskController {
   }
 
   @Put('masters/methods')
-  async saveMethod(@Req() request: AuthRequest, @Body() body: { id?: string; name: string; hint?: string; formula: string }) {
+  async saveMethod(
+    @Req() request: AuthRequest,
+    @Body() body: { id?: string; name: string; hint?: string; formula: string; scoreKind?: string },
+  ) {
     try {
       const data = await this.kpiService.saveMethod(this.actor(request), body);
       return new CommonResponse('Metode disimpan', HttpStatus.OK, data);

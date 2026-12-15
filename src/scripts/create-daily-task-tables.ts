@@ -7,8 +7,14 @@ const statements = [
      name NVARCHAR(80) NOT NULL,
      hint NVARCHAR(400) NOT NULL,
      formula NVARCHAR(400) NOT NULL,
+     scoreKind VARCHAR(40) NOT NULL CONSTRAINT DF_DT_KPI_METHOD_scoreKind DEFAULT 'gte',
      sortOrder INT NOT NULL CONSTRAINT DF_DT_KPI_METHOD_sort DEFAULT 0
    )`,
+  `IF COL_LENGTH(N'dbo.DT_KPI_METHOD', N'scoreKind') IS NULL
+   ALTER TABLE dbo.DT_KPI_METHOD ADD scoreKind VARCHAR(40) NOT NULL
+     CONSTRAINT DF_DT_KPI_METHOD_scoreKind DEFAULT 'gte'`,
+  `UPDATE dbo.DT_KPI_METHOD SET scoreKind = id
+   WHERE id IN ('gte','lte','fixed-date','late-days','findings','zero','subordinate')`,
   `IF OBJECT_ID(N'dbo.DT_KPI_CATEGORY', N'U') IS NULL
    CREATE TABLE dbo.DT_KPI_CATEGORY (
      id VARCHAR(40) NOT NULL PRIMARY KEY,

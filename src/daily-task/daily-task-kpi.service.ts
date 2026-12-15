@@ -12,7 +12,7 @@ import { PushService } from '../notifications/push.service';
 import { DropboxStorageService } from '../storage/dropbox.storage.service';
 import { MailService } from '../utils/mail/mail.service';
 import { DailyTaskService } from './daily-task.service';
-import { KPI_CATEGORIES, KPI_METHODS } from './daily-task.seed';
+import { KPI_CATEGORIES, KPI_METHODS, KPI_SCORE_KINDS, type KpiScoreKind } from './daily-task.seed';
 
 type TargetInput = {
   id?: string;
@@ -78,7 +78,17 @@ export class DailyTaskKpiService implements OnModuleInit {
         name: method.name,
         hint: method.hint,
         formula: method.formula,
+        scoreKind: method.scoreKind || method.id,
       })),
+      scoreKinds: KPI_SCORE_KINDS.map((id) => {
+        const seed = KPI_METHODS.find((method) => method.id === id);
+        return {
+          id,
+          name: seed?.name ?? id,
+          formula: seed?.formula ?? '',
+          hint: seed?.hint ?? '',
+        };
+      }),
       categories: categories.map((category) => ({
         id: category.id,
         min: category.min,
@@ -103,10 +113,14 @@ export class DailyTaskKpiService implements OnModuleInit {
     };
   }
 
-  async saveMethod(actorNik: string, input: { id?: string; name: string; hint?: string; formula: string }) {
+  async saveMethod(
+    actorNik: string,
+    input: { id?: string; name: string; hint?: string; formula: string; scoreKind?: string },
+  ) {
     const name = input.name?.trim();
     const formula = input.formula?.trim();
     if (!name || !formula) throw new BadRequestException('Nama dan rumus wajib diisi');
+    const scoreKind = this.normalizeScoreKind(input.scoreKind, input.id);
     const id = (input.id?.trim() || crypto.randomUUID()).slice(0, 40);
     await this.assertMaster(actorNik);
     const hint = input.hint?.trim() ?? '';
@@ -114,8 +128,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     const saved = await this.prisma.$transaction(async (tx) => {
       const row = await tx.dT_KPI_METHOD.upsert({
         where: { id },
-        create: { id, name, hint, formula, sortOrder: before?.sortOrder ?? 100 },
-        update: { name, hint },
+        create: { id, name, hint, formula, scoreKind, sortOrder: before?.sortOrder ?? 100 },
+        update: { name, hint, formula, scoreKind },
       });
       await this.writeLog(tx, {
         actorNik,
@@ -128,7 +142,13 @@ export class DailyTaskKpiService implements OnModuleInit {
       });
       return row;
     });
-    return { id: saved.id, name: saved.name, hint: saved.hint, formula: saved.formula };
+    return {
+      id: saved.id,
+      name: saved.name,
+      hint: saved.hint,
+      formula: saved.formula,
+      scoreKind: saved.scoreKind,
+    };
   }
 
   async saveCategory(actorNik: string, input: { id?: string; min: number; label: string }) {
@@ -2194,12 +2214,35 @@ export class DailyTaskKpiService implements OnModuleInit {
     }
   }
 
+  private normalizeScoreKind(raw: string | undefined, methodId?: string): KpiScoreKind {
+    const candidate = (raw?.trim() || methodId?.trim() || 'gte') as string;
+    if ((KPI_SCORE_KINDS as readonly string[]).includes(candidate)) {
+      return candidate as KpiScoreKind;
+    }
+    throw new BadRequestException(
+      `scoreKind tidak valid. Pilih salah satu: ${KPI_SCORE_KINDS.join(', ')}`,
+    );
+  }
+
+  private async ensureMethodScoreKindColumn() {
+    await this.prisma.$executeRawUnsafe(`
+      IF COL_LENGTH(N'dbo.DT_KPI_METHOD', N'scoreKind') IS NULL
+      ALTER TABLE dbo.DT_KPI_METHOD ADD scoreKind VARCHAR(40) NOT NULL
+        CONSTRAINT DF_DT_KPI_METHOD_scoreKind DEFAULT 'gte'
+    `);
+    await this.prisma.$executeRawUnsafe(`
+      UPDATE dbo.DT_KPI_METHOD SET scoreKind = id
+      WHERE id IN ('gte','lte','fixed-date','late-days','findings','zero','subordinate')
+    `);
+  }
+
   private async ensureSeed() {
+    await this.ensureMethodScoreKindColumn();
     for (const [index, method] of KPI_METHODS.entries()) {
       await this.prisma.dT_KPI_METHOD.upsert({
         where: { id: method.id },
         create: { ...method, sortOrder: index },
-        update: {},
+        update: { scoreKind: method.scoreKind },
       });
     }
     for (const category of KPI_CATEGORIES) {

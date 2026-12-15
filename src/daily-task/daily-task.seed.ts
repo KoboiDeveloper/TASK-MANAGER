@@ -1,13 +1,26 @@
 export const ANDI_NIK = '00000030';
 
+/** Built-in scoring algorithms (FE `score.ts`). Custom methods pick one via `scoreKind`. */
+export const KPI_SCORE_KINDS = [
+  'gte',
+  'lte',
+  'fixed-date',
+  'late-days',
+  'findings',
+  'zero',
+  'subordinate',
+] as const;
+
+export type KpiScoreKind = (typeof KPI_SCORE_KINDS)[number];
+
 export const KPI_METHODS = [
-  { id: 'gte', name: '≥ Target', hint: 'Isi persentase atau jumlah realisasi. Contoh: 96', formula: 'MIN(100, realisasi ÷ target × 100)' },
-  { id: 'lte', name: '≤ Target', hint: 'Isi realisasi dalam persen. Contoh: 95. Angka 0 dihitung 100.', formula: 'MIN(100, target ÷ realisasi × 100)' },
-  { id: 'fixed-date', name: 'Tanggal Pasti', hint: 'Isi tanggal selesai. Contoh: 12/11/2026', formula: 'Tepat waktu 100, telat 1 hari kerja 75, 2 hari 50, 3 hari 25, lebih dari itu 0' },
-  { id: 'late-days', name: 'Hari Terlambat', hint: 'Isi jumlah hari kerja terlambat. 0 berarti tepat waktu.', formula: '100 − 25 × hari terlambat, minimal 0' },
-  { id: 'findings', name: 'Jumlah Temuan', hint: 'Isi jumlah temuan. 0 berarti tidak ada temuan.', formula: '100 − 25 × jumlah temuan, minimal 0' },
-  { id: 'zero', name: 'Zero Tolerance', hint: 'Isi jumlah kejadian. 0 berarti tidak ada kejadian.', formula: '0 kejadian = 100, satu atau lebih = 0' },
-  { id: 'subordinate', name: 'KPI Bawahan', hint: 'Isi rata-rata nilai akhir KPI bawahan. Contoh: 92,5', formula: 'MIN(100, realisasi ÷ target × 100)' },
+  { id: 'gte', scoreKind: 'gte', name: '≥ Target', hint: 'Isi persentase atau jumlah realisasi. Contoh: 96', formula: 'MIN(100, realisasi ÷ target × 100)' },
+  { id: 'lte', scoreKind: 'lte', name: '≤ Target', hint: 'Isi realisasi dalam persen. Contoh: 95. Angka 0 dihitung 100.', formula: 'MIN(100, target ÷ realisasi × 100)' },
+  { id: 'fixed-date', scoreKind: 'fixed-date', name: 'Tanggal Pasti', hint: 'Isi tanggal selesai. Contoh: 12/11/2026', formula: 'Tepat waktu 100, telat 1 hari kerja 75, 2 hari 50, 3 hari 25, lebih dari itu 0' },
+  { id: 'late-days', scoreKind: 'late-days', name: 'Hari Terlambat', hint: 'Isi jumlah hari kerja terlambat. 0 berarti tepat waktu.', formula: '100 − 25 × hari terlambat, minimal 0' },
+  { id: 'findings', scoreKind: 'findings', name: 'Jumlah Temuan', hint: 'Isi jumlah temuan. 0 berarti tidak ada temuan.', formula: '100 − 25 × jumlah temuan, minimal 0' },
+  { id: 'zero', scoreKind: 'zero', name: 'Zero Tolerance', hint: 'Isi jumlah kejadian. 0 berarti tidak ada kejadian.', formula: '0 kejadian = 100, satu atau lebih = 0' },
+  { id: 'subordinate', scoreKind: 'subordinate', name: 'KPI Bawahan', hint: 'Isi rata-rata nilai akhir KPI bawahan. Contoh: 92,5', formula: 'MIN(100, realisasi ÷ target × 100)' },
 ] as const;
 
 export const KPI_CATEGORIES = [

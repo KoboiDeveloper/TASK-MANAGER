@@ -696,6 +696,8 @@ model DT_KPI_METHOD {
   name      String          @db.NVarChar(80)
   hint      String          @db.NVarChar(400)
   formula   String          @db.NVarChar(400)
+  /// Built-in scorer key used by FE score.ts (gte, lte, fixed-date, …).
+  scoreKind String          @default("gte") @db.VarChar(40)
   sortOrder Int             @default(0)
   targets   DT_KPI_TARGET[]
 }
