@@ -404,7 +404,8 @@ export class DailyTaskController {
   @UseInterceptors(
     FileFieldsInterceptor([{ name: 'files', maxCount: 10 }], {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 15 * 1024 * 1024 },
+      // Ceiling 70MB (Excel Accounting/Tax); service enforces 15MB otherwise.
+      limits: { fileSize: 70 * 1024 * 1024 },
     }),
   )
   async extraFiles(
@@ -443,7 +444,7 @@ export class DailyTaskController {
   @UseInterceptors(
     FileFieldsInterceptor([{ name: 'file', maxCount: 1 }], {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 15 * 1024 * 1024 },
+      limits: { fileSize: 70 * 1024 * 1024 },
     }),
   )
   async reopen(
@@ -573,7 +574,7 @@ export class DailyTaskController {
   @UseInterceptors(
     FileFieldsInterceptor([{ name: 'files', maxCount: 10 }], {
       storage: multer.memoryStorage(),
-      limits: { fileSize: 15 * 1024 * 1024 },
+      limits: { fileSize: 70 * 1024 * 1024 },
     }),
   )
   async files(

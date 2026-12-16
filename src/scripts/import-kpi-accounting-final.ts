@@ -6,6 +6,34 @@ config();
 
 const FILE =
   process.argv[2] || 'C:\\Users\\basko\\Downloads\\KPI_Dwi_Astono_Final.xlsx';
+/** Opsional: batasi import ke NIK tertentu (comma-separated), contoh: 00004429 */
+const ONLY_NIKS = (process.argv[3] || process.env.ONLY_NIK || '')
+  .split(',')
+  .map((value) => value.trim().replace(/\.0+$/, '').padStart(8, '0'))
+  .filter((value) => /^\d{8}$/.test(value));
+
+/** Nama panggilan di Excel → NIK HRIS (bila kolom NIK kosong). */
+const NAME_TO_NIK: Record<string, string> = {
+  rico: '00002886',
+  'rico nur eden': '00002886',
+  nanda: '00003840',
+  'nanda setyawan': '00003840',
+  sakha: '00003984',
+  'muhammad sakha marami': '00003984',
+  suci: '00002973',
+  'suci lestari': '00002973',
+  renaldi: '00004043',
+  'renaldi haditiatmadja': '00004043',
+  rafly: '00004481',
+  'rafly ahmad fahrezi': '00004481',
+  bayu: '00003993',
+  'bayu pamungkas': '00003993',
+  'dwi astono': '00000117',
+  marni: '00000063',
+  'marni astuti': '00000063',
+  tiara: '00003719',
+  'tiara elsya medyana': '00003719',
+};
 
 const METHODS: Record<string, string> = {
   '≥ target': 'gte',
@@ -117,6 +145,19 @@ function methodIdOf(value: unknown): string {
   return 'gte';
 }
 
+function resolveNik(nikCell: unknown, nameCell: unknown): string {
+  const nik = nikOf(nikCell);
+  if (/^\d{8}$/.test(nik)) return nik;
+  const name = text(nameCell).toLowerCase();
+  if (!name) return '';
+  const exact = NAME_TO_NIK[name];
+  if (exact) return exact;
+  const hit = Object.entries(NAME_TO_NIK).find(
+    ([alias]) => name.includes(alias) || alias.includes(name),
+  );
+  return hit?.[1] ?? '';
+}
+
 function dueMeta(
   value: unknown,
   period: { year: number; month: number },
@@ -130,6 +171,13 @@ function dueMeta(
       seasonal: false,
     };
   }
+  if (raw.includes('harian') || raw === 'daily') {
+    return {
+      due: { day: endDay, shift: 0 },
+      cadence: 'daily',
+      seasonal: false,
+    };
+  }
   if (
     raw.includes('3 bulan') ||
     raw.includes('kuartal') ||
@@ -140,6 +188,13 @@ function dueMeta(
       due: { day: endDay, shift: 0 },
       cadence: 'monthly',
       seasonal: true,
+    };
+  }
+  if (raw.includes('bulanan') || raw.includes('mingguan') || raw.includes('closing')) {
+    return {
+      due: { day: endDay, shift: 0 },
+      cadence: raw.includes('mingguan') ? 'weekly' : 'monthly',
+      seasonal: false,
     };
   }
   if (partsOf(value)) {
@@ -209,9 +264,9 @@ function parsePeople(
       kpi = null;
       continue;
     }
-    const nik = nikOf(row[2]);
+    const nik = resolveNik(row[2], row[3]);
     if (/^\d{8}$/.test(nik) && (!current || current.nik !== nik)) {
-      current = { nik, name: text(row[3]), kpis: [] };
+      current = { nik, name: text(row[3]) || nik, kpis: [] };
       people.push(current);
       kpi = null;
     }
@@ -266,8 +321,17 @@ async function main() {
     raw: true,
     defval: '',
   }) as unknown[][];
-  const people = parsePeople(rows, period);
-  if (people.length === 0) throw new Error('Tidak ada KPI yang terbaca');
+  let people = parsePeople(rows, period);
+  if (ONLY_NIKS.length > 0) {
+    people = people.filter((person) => ONLY_NIKS.includes(person.nik));
+  }
+  if (people.length === 0) {
+    throw new Error(
+      ONLY_NIKS.length
+        ? `Tidak ada KPI untuk NIK: ${ONLY_NIKS.join(', ')}`
+        : 'Tidak ada KPI yang terbaca',
+    );
+  }
   for (const person of people) {
     const empty = person.kpis.find((item) => item.targets.length === 0 || !item.title);
     if (empty) {
@@ -280,6 +344,20 @@ async function main() {
     const niks = people.map((person) => person.nik);
     const summary = await prisma.$transaction(
       async (tx) => {
+        // Hapus semua input lama per NIK (entry/file/check) + KPI lama, lalu insert ulang.
+        const orphanEntries = await tx.dT_KPI_ENTRY.findMany({
+          where: { nik: { in: niks } },
+          select: { id: true },
+        });
+        const orphanEntryIds = orphanEntries.map((row) => row.id);
+        if (orphanEntryIds.length) {
+          await tx.dT_KPI_ENTRY_CHECK.deleteMany({ where: { entryId: { in: orphanEntryIds } } });
+          await tx.dT_KPI_ENTRY_FILE.deleteMany({ where: { entryId: { in: orphanEntryIds } } });
+          await tx.dT_KPI_ENTRY.deleteMany({ where: { id: { in: orphanEntryIds } } });
+        }
+        await tx.dT_KPI_REOPEN.deleteMany({ where: { nik: { in: niks } } });
+        await tx.dT_TASK_KPI_LINK.deleteMany({ where: { assigneeNik: { in: niks } } });
+
         const existing = await tx.dT_KPI.findMany({
           where: { ownerNik: { in: niks } },
           select: { id: true },
@@ -292,17 +370,8 @@ async function main() {
           });
           const targetIds = targets.map((row) => row.id);
           if (targetIds.length) {
-            const entries = await tx.dT_KPI_ENTRY.findMany({
-              where: { targetId: { in: targetIds } },
-              select: { id: true },
-            });
-            const entryIds = entries.map((row) => row.id);
-            if (entryIds.length) {
-              await tx.dT_KPI_ENTRY_CHECK.deleteMany({ where: { entryId: { in: entryIds } } });
-              await tx.dT_KPI_ENTRY_FILE.deleteMany({ where: { entryId: { in: entryIds } } });
-              await tx.dT_KPI_ENTRY.deleteMany({ where: { id: { in: entryIds } } });
-            }
             await tx.dT_KPI_REOPEN.deleteMany({ where: { targetId: { in: targetIds } } });
+            await tx.dT_TASK_KPI_LINK.deleteMany({ where: { targetId: { in: targetIds } } });
             await tx.dT_KPI_TARGET.deleteMany({ where: { id: { in: targetIds } } });
           }
           await tx.dT_KPI.deleteMany({ where: { id: { in: kpiIds } } });

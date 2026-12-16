@@ -1616,24 +1616,9 @@ export class DailyTaskKpiService implements OnModuleInit {
     }
     const targetLabel = await this.kpiTitle(targetId);
     const notifyLabel = await this.targetText(targetId);
-    const uploaded: { url: string; filename: string; mimeType: string; bytes: number }[] = [];
-    for (const file of files) {
-      if (!file?.buffer?.length) continue;
-      if (file.size > 15 * 1024 * 1024) throw new BadRequestException('Maksimum ukuran file 15MB');
-      const filename = (file.originalname || 'file').slice(0, 255);
-      const safe = filename.replace(/[^\w.-]+/g, '_');
-      const stored = await this.storage.uploadFile(
-        `daily-task/${nik}/${month}/${Date.now()}_${safe}`,
-        file.buffer,
-        file.mimetype || 'application/octet-stream',
-      );
-      uploaded.push({
-        url: stored.url,
-        filename,
-        mimeType: file.mimetype || 'application/octet-stream',
-        bytes: file.size,
-      });
-    }
+    const uploaded = files.length
+      ? await this.storeUploads(nik, month, files, departmentId)
+      : [];
     const saved = await this.prisma.$transaction(async (tx) => {
       const before = await tx.dT_KPI_ENTRY.findUnique({
         where: { targetId_nik_month: { targetId, nik, month } },
@@ -1818,7 +1803,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     const serialized = this.serializeRefs(mergedProjectIds, mergedTaskRefs);
     const extraLabel = await this.kpiTitle(targetId);
     const notifyLabel = await this.targetText(targetId);
-    const uploaded = files.length ? await this.storeUploads(nik, month, files) : [];
+    const uploaded = files.length ? await this.storeUploads(nik, month, files, departmentId) : [];
     const saved = await this.prisma.$transaction(async (tx) => {
       if (!entry) {
         entry = await tx.dT_KPI_ENTRY.create({
@@ -2274,7 +2259,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     const latest = await this.latestReopen(targetId, nik, month);
     if (latest?.status === 'pending') throw new BadRequestException('Permohonan BA masih menunggu keputusan');
     if (latest?.status === 'approved') throw new BadRequestException('Pembukaan upload sudah disetujui');
-    const [stored] = await this.storeUploads(nik, month, [file]);
+    const [stored] = await this.storeUploads(nik, month, [file], departmentId);
     const saved = await this.prisma.dT_KPI_REOPEN.create({
       data: {
         targetId,
@@ -2715,12 +2700,61 @@ export class DailyTaskKpiService implements OnModuleInit {
     };
   }
 
-  private async storeUploads(nik: string, month: string, files: Express.Multer.File[]) {
+  private async departmentNameOf(departmentId: string): Promise<string> {
+    const id = departmentId?.trim();
+    if (!id) return '';
+    const rows = await this.prisma.$queryRaw<{ name: string | null }[]>`
+      SELECT TOP 1 LTRIM(RTRIM(d.DepartemenStr)) AS name
+      FROM hris.dbo.tbldepartemen d
+      WHERE LTRIM(RTRIM(CONVERT(varchar(30), d.DepartemenIDLng))) = ${id}
+    `;
+    return rows[0]?.name?.trim() || '';
+  }
+
+  private isAccountingOrTaxDept(name: string): boolean {
+    const n = name.trim().toUpperCase();
+    if (!n) return false;
+    if (n.includes('ACCOUNTING')) return true;
+    return n === 'TAX' || n.startsWith('TAX ') || n.endsWith(' TAX') || n.includes(' TAX ');
+  }
+
+  private isExcelUpload(filename: string, mimeType?: string | null): boolean {
+    const name = filename.toLowerCase();
+    const mime = (mimeType || '').toLowerCase();
+    return (
+      name.endsWith('.xls') ||
+      name.endsWith('.xlsx') ||
+      name.endsWith('.xlsm') ||
+      mime.includes('excel') ||
+      mime.includes('spreadsheetml')
+    );
+  }
+
+  private maxUploadBytes(departmentName: string, filename: string, mimeType?: string | null): number {
+    const base = 15 * 1024 * 1024;
+    const excelAccountingTax = 70 * 1024 * 1024;
+    if (this.isAccountingOrTaxDept(departmentName) && this.isExcelUpload(filename, mimeType)) {
+      return excelAccountingTax;
+    }
+    return base;
+  }
+
+  private async storeUploads(
+    nik: string,
+    month: string,
+    files: Express.Multer.File[],
+    departmentId?: string,
+  ) {
+    const departmentName = departmentId ? await this.departmentNameOf(departmentId) : '';
     const uploaded: { url: string; filename: string; mimeType: string; bytes: number }[] = [];
     for (const file of files) {
       if (!file?.buffer?.length) continue;
-      if (file.size > 15 * 1024 * 1024) throw new BadRequestException('Maksimum ukuran file 15MB');
       const filename = (file.originalname || 'file').slice(0, 255);
+      const maxBytes = this.maxUploadBytes(departmentName, filename, file.mimetype);
+      if (file.size > maxBytes) {
+        const maxMb = Math.round(maxBytes / (1024 * 1024));
+        throw new BadRequestException(`Maksimum ukuran file ${maxMb}MB (${filename})`);
+      }
       const safe = filename.replace(/[^\w.-]+/g, '_');
       const stored = await this.storage.uploadFile(
         `daily-task/${nik}/${month}/${Date.now()}_${safe}`,
