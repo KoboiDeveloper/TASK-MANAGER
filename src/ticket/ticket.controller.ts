@@ -12,6 +12,7 @@ import {
   Request,
   Req,
   Logger,
+  BadRequestException,
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { TicketService } from './ticket.service';
@@ -23,13 +24,18 @@ import { AuthGuard } from '../security/authGuard';
 import { Roles } from '../security/roles.decorator';
 import { DT_USER } from '@prisma/client';
 import { RequestRepairTransactionDto } from './dto/request/requestTicketCommand';
+import { CancelCorrectionDto, CreateCorrectionDto, TicketNoDto } from './dto/request/requestCorrection.dto';
+import { TicketCorrectionService } from './ticket-correction.service';
 import multer from 'multer';
 import { UserTicketSummaryDto } from './dto/response/responseTIcket.dto';
 
 @Controller('api/tickets')
 export class TicketController {
   private readonly logger = new Logger(TicketService.name);
-  constructor(private readonly ticketService: TicketService) {}
+  constructor(
+    private readonly ticketService: TicketService,
+    private readonly correctionService: TicketCorrectionService,
+  ) {}
 
   @UseGuards(AuthGuard)
   @Roles('SUPER')
@@ -88,6 +94,71 @@ export class TicketController {
       return new CommonResponse('Summary List By User', HttpStatus.OK, data);
     } catch (e) {
       return handleException((e as Error).message);
+    }
+  }
+
+  @UseGuards(AuthGuard)
+  @Roles('SUPER', 'ADMIN')
+  @Get('correction/precheck')
+  async precheckCorrection(@Query('ticketNo') ticketNo?: string) {
+    try {
+      if (!ticketNo?.trim()) throw new BadRequestException('ticketNo wajib');
+      const data = await this.correctionService.precheck(ticketNo);
+      return new CommonResponse('Precheck koreksi', HttpStatus.OK, data);
+    } catch (e) {
+      return handleException(e);
+    }
+  }
+
+  @UseGuards(AuthGuard)
+  @Roles('SUPER', 'ADMIN')
+  @Get('correction/status')
+  async correctionStatus(@Query('ticketNo') ticketNo?: string) {
+    try {
+      if (!ticketNo?.trim()) throw new BadRequestException('ticketNo wajib');
+      const data = await this.correctionService.status(ticketNo);
+      return new CommonResponse('Status koreksi', HttpStatus.OK, data);
+    } catch (e) {
+      return handleException(e);
+    }
+  }
+
+  @UseGuards(AuthGuard)
+  @Roles('SUPER', 'ADMIN')
+  @Post('correction')
+  async createCorrection(@Body() body: CreateCorrectionDto, @Req() request: Request) {
+    const user = request['user'] as DT_USER;
+    try {
+      const data = await this.correctionService.create(body, user.nik);
+      return new CommonResponse(data.message, HttpStatus.OK, data);
+    } catch (e) {
+      return handleException(e);
+    }
+  }
+
+  @UseGuards(AuthGuard)
+  @Roles('SUPER', 'ADMIN')
+  @Post('correction/cancel')
+  async cancelCorrection(@Body() body: CancelCorrectionDto, @Req() request: Request) {
+    const user = request['user'] as DT_USER;
+    try {
+      const data = await this.correctionService.cancel(body.ticketNo, user.nik, body.reason);
+      return new CommonResponse(data.message, HttpStatus.OK, data);
+    } catch (e) {
+      return handleException(e);
+    }
+  }
+
+  @UseGuards(AuthGuard)
+  @Roles('SUPER', 'ADMIN')
+  @Post('correction/force')
+  async forceCorrection(@Body() body: TicketNoDto, @Req() request: Request) {
+    const user = request['user'] as DT_USER;
+    try {
+      const data = await this.correctionService.forceServerOnly(body.ticketNo, user.nik);
+      return new CommonResponse(data.message, HttpStatus.OK, data);
+    } catch (e) {
+      return handleException(e);
     }
   }
 

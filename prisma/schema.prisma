@@ -79,6 +79,7 @@ model DT_TICKET {
   idtv            String? @db.VarChar(12)
   billCode        String? @db.VarChar(20)
   grandTotal      String? @db.VarChar(20)
+  clientId        String? @map("Client_ID") @db.VarChar(20)
 
   images DT_IMAGES[] @relation("TicketImages")
 

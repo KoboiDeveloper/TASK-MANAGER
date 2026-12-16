@@ -75,4 +75,14 @@ export class CreateTicketDto {
   @IsString()
   @MaxLength(12)
   idtv!: string;
+
+  @IsOptional()
+  @Transform(({ value }) => {
+    if (value == null) return undefined;
+    const trimmed = String(value).trim();
+    return trimmed === '' ? null : trimmed;
+  })
+  @IsString()
+  @MaxLength(20)
+  Client_ID?: string | null;
 }

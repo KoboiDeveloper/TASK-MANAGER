@@ -183,6 +183,7 @@ export class TicketService {
       billCode,
       grandTotal,
       idtv,
+      Client_ID,
     } = data;
 
     // ✅ UPLOAD IMAGES DULU (sebelum transaksi DB)
@@ -251,6 +252,7 @@ export class TicketService {
             isDirectSelling,
             billCode,
             grandTotal,
+            clientId: Client_ID ?? null,
           },
         });
 

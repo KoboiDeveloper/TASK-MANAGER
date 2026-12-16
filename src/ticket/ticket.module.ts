@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { TicketService } from './ticket.service';
 import { TicketController } from './ticket.controller';
+import { TicketCorrectionService } from './ticket-correction.service';
+import { PosSqlService } from './pos-sql.service';
 import { MulterModule } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { UserModule } from '../user/user.module';
@@ -19,6 +21,6 @@ import { StorageModule } from '../storage/storage.module';
     }),
   ],
   controllers: [TicketController],
-  providers: [TicketService],
+  providers: [TicketService, TicketCorrectionService, PosSqlService],
 })
 export class TicketModule {}

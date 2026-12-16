@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "types": ["node", "express", "jest"],
+    "types": ["node", "express", "jest", "mssql"],
     "esModuleInterop": true,
     "module": "commonjs",
     "declaration": true,
