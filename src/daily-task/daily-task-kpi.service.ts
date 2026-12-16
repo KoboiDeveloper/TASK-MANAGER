@@ -45,6 +45,19 @@ const MONTHS: Record<string, number> = {
   agu: 8, aug: 8, sep: 9, okt: 10, oct: 10, nov: 11, des: 12, dec: 12,
 };
 
+/** Default HEAD evaluator seed (inactive until SUPER activates). */
+const SEED_EVALUATOR_NIK = '00000711';
+const SEED_EVALUATOR_SUBJECTS = [
+  '00000117',
+  '00000063',
+  '00000012',
+  '00002886',
+  '00002751',
+  '00003170',
+  '00000574',
+] as const;
+const SEED_EVALUATOR_CREATED_BY = '00003287';
+
 @Injectable()
 export class DailyTaskKpiService implements OnModuleInit {
   private readonly logger = new Logger(DailyTaskKpiService.name);
@@ -99,6 +112,13 @@ export class DailyTaskKpiService implements OnModuleInit {
 
   async access(actorNik: string) {
     const profile = await this.profile(actorNik);
+    const subjectNiks = await this.subjectsOfEvaluator(profile.nik);
+    const evaluatorSubjects = await Promise.all(
+      subjectNiks.map(async (nik) => ({
+        nik,
+        departmentId: await this.departmentOf(nik),
+      })),
+    );
     return {
       nik: profile.nik,
       roleId: profile.roleId,
@@ -110,6 +130,10 @@ export class DailyTaskKpiService implements OnModuleInit {
       canSeeTeam: profile.canSeeTeam,
       /** department = seluruh anggota dept; subordinates = staf di bawah pangkatnya saja. */
       teamMode: profile.teamMode,
+      /** Active subjects this actor evaluates (HEAD penilaian). */
+      evaluatorSubjects,
+      /** Active evaluator for the actor themself, if any. */
+      evaluatedBy: await this.activeEvaluatorOf(profile.nik),
     };
   }
 
@@ -176,6 +200,165 @@ export class DailyTaskKpiService implements OnModuleInit {
       return row;
     });
     return { id: saved.id, min: saved.min, label: saved.label };
+  }
+
+  async listEvaluatorAssignments(actorNik: string) {
+    await this.assertMaster(actorNik);
+    await this.ensureEvaluatorAssignmentSeed();
+    const rows = await this.prisma.$queryRaw<
+      Array<{
+        id: string
+        evaluatorNik: string
+        subjectNik: string
+        active: boolean | number
+        createdBy: string
+        createdAt: Date
+        updatedAt: Date
+      }>
+    >`
+      SELECT
+        CONVERT(varchar(36), id) AS id,
+        LTRIM(RTRIM(evaluatorNik)) AS evaluatorNik,
+        LTRIM(RTRIM(subjectNik)) AS subjectNik,
+        active,
+        LTRIM(RTRIM(createdBy)) AS createdBy,
+        createdAt,
+        updatedAt
+      FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+      ORDER BY evaluatorNik, subjectNik
+    `;
+    const niks = [
+      ...new Set(
+        rows.flatMap((row) => [row.evaluatorNik.trim(), row.subjectNik.trim()]).filter(Boolean),
+      ),
+    ];
+    const people = await this.dailyTask.employeesByNiks(niks);
+    const nameByNik = new Map(people.map((person) => [person.nik, person.name]));
+    return rows.map((row) => {
+      const evaluatorNik = row.evaluatorNik.trim();
+      const subjectNik = row.subjectNik.trim();
+      return {
+        id: row.id,
+        evaluatorNik,
+        evaluatorName: nameByNik.get(evaluatorNik) ?? null,
+        subjectNik,
+        subjectName: nameByNik.get(subjectNik) ?? null,
+        active: Boolean(row.active),
+        createdBy: row.createdBy.trim(),
+        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+        updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
+      };
+    });
+  }
+
+  /**
+   * Replace subject set for one evaluator. When active=true, at most one active evaluator per subject.
+   */
+  async saveEvaluatorAssignments(
+    actorNik: string,
+    input: { evaluatorNik: string; subjectNiks: string[]; active: boolean },
+  ) {
+    await this.assertMaster(actorNik);
+    const evaluatorNik = this.assertNik(input.evaluatorNik);
+    const subjectNiks = [
+      ...new Set((input.subjectNiks ?? []).map((nik) => this.assertNik(nik))),
+    ].filter((nik) => nik !== evaluatorNik);
+    const active = Boolean(input.active);
+
+    if (active) {
+      for (const subjectNik of subjectNiks) {
+        const conflict = await this.prisma.$queryRaw<{ evaluatorNik: string }[]>`
+          SELECT TOP 1 LTRIM(RTRIM(evaluatorNik)) AS evaluatorNik
+          FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+          WHERE subjectNik = ${subjectNik} AND active = 1 AND evaluatorNik <> ${evaluatorNik}
+        `;
+        if (conflict[0]?.evaluatorNik) {
+          throw new BadRequestException(
+            `NIK ${subjectNik} sudah punya penilai aktif (${conflict[0].evaluatorNik.trim()})`,
+          );
+        }
+      }
+    }
+
+    const existing = await this.prisma.$queryRaw<
+      Array<{ id: string; subjectNik: string }>
+    >`
+      SELECT CONVERT(varchar(36), id) AS id, LTRIM(RTRIM(subjectNik)) AS subjectNik
+      FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+      WHERE evaluatorNik = ${evaluatorNik}
+    `;
+    const keep = new Set(subjectNiks);
+    for (const row of existing) {
+      if (!keep.has(row.subjectNik.trim())) {
+        await this.prisma.$executeRaw`
+          DELETE FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT WHERE id = ${row.id}
+        `;
+      }
+    }
+    const bySubject = new Map(existing.map((row) => [row.subjectNik.trim(), row.id]));
+    const activeBit = active ? 1 : 0;
+    for (const subjectNik of subjectNiks) {
+      const id = bySubject.get(subjectNik);
+      if (id) {
+        await this.prisma.$executeRaw`
+          UPDATE dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+          SET active = ${activeBit}, updatedAt = SYSUTCDATETIME()
+          WHERE id = ${id}
+        `;
+      } else {
+        const newId = crypto.randomUUID();
+        await this.prisma.$executeRaw`
+          INSERT INTO dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+            (id, evaluatorNik, subjectNik, active, createdBy, createdAt, updatedAt)
+          VALUES
+            (${newId}, ${evaluatorNik}, ${subjectNik}, ${activeBit}, ${actorNik.trim()},
+             SYSUTCDATETIME(), SYSUTCDATETIME())
+        `;
+      }
+    }
+
+    return this.listEvaluatorAssignments(actorNik);
+  }
+
+  async patchEvaluatorAssignment(actorNik: string, id: string, active: boolean) {
+    await this.assertMaster(actorNik);
+    const assignmentId = id?.trim();
+    if (!assignmentId) throw new BadRequestException('Id assignment tidak valid');
+    const rows = await this.prisma.$queryRaw<
+      Array<{ id: string; evaluatorNik: string; subjectNik: string; active: boolean | number }>
+    >`
+      SELECT
+        CONVERT(varchar(36), id) AS id,
+        LTRIM(RTRIM(evaluatorNik)) AS evaluatorNik,
+        LTRIM(RTRIM(subjectNik)) AS subjectNik,
+        active
+      FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+      WHERE id = ${assignmentId}
+    `;
+    const row = rows[0];
+    if (!row) throw new NotFoundException('Assignment tidak ditemukan');
+    const nextActive = Boolean(active);
+    if (nextActive) {
+      const conflict = await this.prisma.$queryRaw<{ evaluatorNik: string }[]>`
+        SELECT TOP 1 LTRIM(RTRIM(evaluatorNik)) AS evaluatorNik
+        FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+        WHERE subjectNik = ${row.subjectNik.trim()}
+          AND active = 1
+          AND id <> ${assignmentId}
+      `;
+      if (conflict[0]?.evaluatorNik) {
+        throw new BadRequestException(
+          `NIK ${row.subjectNik.trim()} sudah punya penilai aktif (${conflict[0].evaluatorNik.trim()})`,
+        );
+      }
+    }
+    const activeBit = nextActive ? 1 : 0;
+    await this.prisma.$executeRaw`
+      UPDATE dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+      SET active = ${activeBit}, updatedAt = SYSUTCDATETIME()
+      WHERE id = ${assignmentId}
+    `;
+    return this.listEvaluatorAssignments(actorNik);
   }
 
   private startOfTodayWib(): Date {
@@ -510,11 +693,12 @@ export class DailyTaskKpiService implements OnModuleInit {
     const departmentKey = departmentId.trim();
     const employeeNik = this.assertNik(nik);
     const profile = await this.profile(actorNik);
+    const isEval = await this.isActiveEvaluator(profile.nik, employeeNik);
     const seesAll = profile.roleId === 'SUPER' || profile.roleId === 'ADMIN' || profile.kpiAdmin;
-    if (!seesAll && !profile.departmentIds.includes(departmentKey)) {
+    if (!seesAll && !profile.departmentIds.includes(departmentKey) && !isEval) {
       throw new ForbiddenException('KPI departemen ini tidak bisa dilihat');
     }
-    if (employeeNik !== profile.nik) {
+    if (employeeNik !== profile.nik && !isEval) {
       const wideRole =
         profile.roleId === 'HEAD' ||
         profile.roleId === 'SUPER' ||
@@ -720,14 +904,16 @@ export class DailyTaskKpiService implements OnModuleInit {
       }
       byTarget[link.targetId].tasks = existingTasks;
     }
+    const canDecide = await this.mayDecideReopen(profile, departmentKey, employeeNik);
     return {
       kpis,
       entries: byTarget,
       reopens: Object.fromEntries([...latestReopen].map(([id, row]) => [id, this.presentReopen(row)])),
-      canSubmitRealisasi: await this.mayDecideReopen(profile, departmentKey, employeeNik),
-      canDecideReopen: await this.mayDecideReopen(profile, departmentKey, employeeNik),
+      canSubmitRealisasi: canDecide,
+      canDecideReopen: canDecide,
       canUploadFiles: actorNik.trim() === employeeNik,
       canEditKpi: this.mayEditKpi(profile, departmentKey),
+      evaluatedBy: await this.activeEvaluatorOf(employeeNik),
       view:
         profile.roleId === 'STAFF' &&
         !profile.isTeamLead &&
@@ -1051,8 +1237,14 @@ export class DailyTaskKpiService implements OnModuleInit {
   ) {
     this.assertMonth(month);
     const nik = this.assertNik(employeeNik);
-    if (actorNik.trim() !== nik) {
-      throw new ForbiddenException('Hanya karyawan yang bersangkutan yang bisa mengubah status');
+    const actor = actorNik.trim();
+    if (actor !== nik) {
+      const isEval = await this.isActiveEvaluator(actor, nik);
+      if (!isEval) {
+        throw new ForbiddenException(
+          'Hanya karyawan yang bersangkutan atau penilai aktif yang bisa mengubah status',
+        );
+      }
     }
     if (status !== 'todo' && status !== 'doing' && status !== 'done') {
       throw new BadRequestException(
@@ -1769,6 +1961,82 @@ export class DailyTaskKpiService implements OnModuleInit {
     };
   }
 
+  private async resolveStoredFile(actorNik: string, fileId: string) {
+    const id = fileId?.trim();
+    if (!id) throw new BadRequestException('File tidak valid');
+
+    const entryFile = await this.prisma.dT_KPI_ENTRY_FILE.findUnique({
+      where: { id },
+      include: {
+        entry: {
+          select: {
+            nik: true,
+            month: true,
+            target: { select: { kpi: { select: { departmentId: true, ownerNik: true } } } },
+          },
+        },
+      },
+    });
+    if (entryFile) {
+      await this.assertCanViewEmployee(
+        actorNik,
+        entryFile.entry.nik,
+        entryFile.entry.target.kpi.departmentId,
+      );
+      return {
+        url: entryFile.url,
+        filename: entryFile.filename,
+        mimeType: entryFile.mimeType || 'application/octet-stream',
+      };
+    }
+
+    const reopen = await this.prisma.dT_KPI_REOPEN.findUnique({
+      where: { id },
+      select: {
+        nik: true,
+        baUrl: true,
+        baFilename: true,
+        mimeType: true,
+        target: { select: { kpi: { select: { departmentId: true } } } },
+      },
+    });
+    if (reopen) {
+      await this.assertCanViewEmployee(actorNik, reopen.nik, reopen.target.kpi.departmentId);
+      return {
+        url: reopen.baUrl,
+        filename: reopen.baFilename,
+        mimeType: reopen.mimeType || 'application/octet-stream',
+      };
+    }
+
+    throw new NotFoundException('File tidak ditemukan');
+  }
+
+  /**
+   * Stream file bytes for in-app preview/download.
+   * `fileId` may be DT_KPI_ENTRY_FILE.id or DT_KPI_REOPEN.id (BA).
+   */
+  async fileContent(actorNik: string, fileId: string): Promise<{
+    buffer: Buffer;
+    filename: string;
+    mimeType: string;
+  }> {
+    const file = await this.resolveStoredFile(actorNik, fileId);
+    const buffer = await this.storage.downloadSharedUrl(file.url);
+    return {
+      buffer,
+      filename: file.filename,
+      mimeType: file.mimeType,
+    };
+  }
+
+  /** Public-fetchable Dropbox URL for Microsoft/Google office viewers. */
+  async fileEmbedUrl(actorNik: string, fileId: string): Promise<{ url: string; filename: string }> {
+    const file = await this.resolveStoredFile(actorNik, fileId);
+    const url = await this.storage.getEmbeddableUrl(file.url);
+    return { url, filename: file.filename };
+  }
+
   async deleteEntryFile(
     actorNik: string,
     departmentId: string,
@@ -2252,6 +2520,34 @@ export class DailyTaskKpiService implements OnModuleInit {
         update: {},
       });
     }
+    await this.ensureEvaluatorAssignmentSeed();
+  }
+
+  private async ensureEvaluatorAssignmentSeed() {
+    try {
+      for (const subjectNik of SEED_EVALUATOR_SUBJECTS) {
+        const existing = await this.prisma.$queryRaw<{ id: string }[]>`
+          SELECT TOP 1 CONVERT(varchar(36), id) AS id
+          FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+          WHERE evaluatorNik = ${SEED_EVALUATOR_NIK} AND subjectNik = ${subjectNik}
+        `;
+        if (existing[0]?.id) continue;
+        const id = crypto.randomUUID();
+        await this.prisma.$executeRaw`
+          INSERT INTO dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+            (id, evaluatorNik, subjectNik, active, createdBy, createdAt, updatedAt)
+          VALUES
+            (${id}, ${SEED_EVALUATOR_NIK}, ${subjectNik}, 0, ${SEED_EVALUATOR_CREATED_BY},
+             SYSUTCDATETIME(), SYSUTCDATETIME())
+        `;
+      }
+    } catch (error) {
+      this.logger.warn(
+        `ensureEvaluatorAssignmentSeed skipped: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   private async ownsTemplate(nik: string) {
@@ -2583,6 +2879,34 @@ export class DailyTaskKpiService implements OnModuleInit {
     }
   }
 
+  private async assertCanViewEmployee(
+    actorNik: string,
+    employeeNik: string,
+    departmentId: string | null | undefined,
+  ) {
+    const profile = await this.profile(actorNik);
+    const subject = employeeNik.trim();
+    if (await this.isActiveEvaluator(profile.nik, subject)) return;
+    const seesAll = profile.roleId === 'SUPER' || profile.roleId === 'ADMIN' || profile.kpiAdmin;
+    const dept = (departmentId ?? '').trim();
+    if (!seesAll && dept && !profile.departmentIds.includes(dept)) {
+      throw new ForbiddenException('File KPI ini tidak bisa dilihat');
+    }
+    if (subject === profile.nik) return;
+    const wideRole =
+      profile.roleId === 'HEAD' ||
+      profile.roleId === 'SUPER' ||
+      profile.roleId === 'ADMIN' ||
+      profile.kpiAdmin;
+    if (!wideRole && !profile.isTeamLead) {
+      throw new ForbiddenException('Karyawan hanya bisa melihat file KPI sendiri');
+    }
+    if (profile.teamMode === 'subordinates') {
+      const ok = await this.isSubordinateOf(profile, subject);
+      if (!ok) throw new ForbiddenException('Hanya bisa melihat file KPI staf bawahan');
+    }
+  }
+
   private async assertMaster(actorNik: string) {
     const profile = await this.profile(actorNik);
     if (profile.roleId !== 'SUPER' && profile.roleId !== 'ADMIN') {
@@ -2602,7 +2926,11 @@ export class DailyTaskKpiService implements OnModuleInit {
     return department === departmentId;
   }
 
-  /** HEAD dept, atau manager/SM atas bawahan (pangkat lebih rendah). */
+  /**
+   * Who may fill realisasi / decide reopen for a subject sheet.
+   * SUPER/ADMIN always; if subject has an active evaluator assignment, only that evaluator;
+   * otherwise HEAD / kpiAdmin / team-lead rules.
+   */
   private async mayDecideReopen(
     profile: {
       nik: string
@@ -2619,12 +2947,59 @@ export class DailyTaskKpiService implements OnModuleInit {
     const dept = departmentId.trim();
     const subject = subjectNik.trim();
     if (!dept || !subject) return false;
-    if (await this.isHeadOf(profile.nik, dept)) return true;
     if (profile.roleId === 'SUPER' || profile.roleId === 'ADMIN') return true;
+    const assignedEvaluator = await this.activeEvaluatorOf(subject);
+    if (assignedEvaluator) {
+      return profile.nik === assignedEvaluator;
+    }
+    if (await this.isHeadOf(profile.nik, dept)) return true;
     if (profile.kpiAdmin && profile.departmentIds.includes(dept)) return true;
     if (!profile.isTeamLead || profile.teamMode !== 'subordinates') return false;
     if (!profile.departmentIds.includes(dept)) return false;
     return this.isSubordinateOf(profile, subject);
+  }
+
+  private async activeEvaluatorOf(subjectNik: string): Promise<string | null> {
+    const nik = subjectNik?.trim() ?? '';
+    if (!/^\d{8}$/.test(nik)) return null;
+    try {
+      const rows = await this.prisma.$queryRaw<{ evaluatorNik: string }[]>`
+        SELECT TOP 1 LTRIM(RTRIM(evaluatorNik)) AS evaluatorNik
+        FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+        WHERE subjectNik = ${nik} AND active = 1
+      `;
+      const evaluator = rows[0]?.evaluatorNik?.trim() ?? '';
+      return /^\d{8}$/.test(evaluator) ? evaluator : null;
+    } catch (error) {
+      this.logger.warn(
+        `activeEvaluatorOf failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return null;
+    }
+  }
+
+  private async isActiveEvaluator(actorNik: string, subjectNik: string): Promise<boolean> {
+    const evaluator = await this.activeEvaluatorOf(subjectNik);
+    return Boolean(evaluator && evaluator === actorNik.trim());
+  }
+
+  private async subjectsOfEvaluator(actorNik: string): Promise<string[]> {
+    const nik = actorNik?.trim() ?? '';
+    if (!/^\d{8}$/.test(nik)) return [];
+    try {
+      const rows = await this.prisma.$queryRaw<{ subjectNik: string }[]>`
+        SELECT LTRIM(RTRIM(subjectNik)) AS subjectNik
+        FROM dbo.DT_KPI_EVALUATOR_ASSIGNMENT
+        WHERE evaluatorNik = ${nik} AND active = 1
+        ORDER BY subjectNik
+      `;
+      return rows.map((row) => row.subjectNik.trim()).filter((value) => /^\d{8}$/.test(value));
+    } catch (error) {
+      this.logger.warn(
+        `subjectsOfEvaluator failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return [];
+    }
   }
 
   private async departmentOf(nik: string) {

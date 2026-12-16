@@ -274,6 +274,86 @@ export class DropboxStorageService implements IStorageService {
   }
 
   /**
+   * Download bytes from a Dropbox shared/public URL (entry files store shared links, not paths).
+   */
+  async downloadSharedUrl(sharedUrl: string): Promise<Buffer> {
+    const url = (sharedUrl || '').trim();
+    if (!url) throw new BadRequestException('URL file kosong');
+
+    // Prefer Dropbox API (works for team shared links).
+    try {
+      const apiUrl = this.toApiSharedUrl(url);
+      const response = await this.dropbox.sharingGetSharedLinkFile({ url: apiUrl });
+      const binary = (response.result as { fileBinary?: ArrayBuffer | Buffer | string }).fileBinary;
+      if (binary) {
+        if (Buffer.isBuffer(binary)) return binary;
+        if (typeof binary === 'string') return Buffer.from(binary, 'binary');
+        return Buffer.from(binary);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `sharingGetSharedLinkFile failed, fallback HTTP: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
+    const direct = this.toDirectUrl(url);
+    const res = await fetch(direct, { redirect: 'follow' });
+    if (!res.ok) {
+      throw new BadRequestException(`Gagal unduh file Dropbox (${res.status})`);
+    }
+    const ab = await res.arrayBuffer();
+    if (!ab.byteLength) throw new BadRequestException('File Dropbox kosong');
+    return Buffer.from(ab);
+  }
+
+  /** Dropbox sharing API expects www.dropbox.com shared link (not dl.*). */
+  private toApiSharedUrl(sharedUrl: string): string {
+    try {
+      const parsed = new URL(sharedUrl);
+      if (parsed.hostname.includes('dropbox')) {
+        parsed.hostname = 'www.dropbox.com';
+        parsed.searchParams.delete('raw');
+        parsed.searchParams.set('dl', '0');
+      }
+      return parsed.toString();
+    } catch {
+      return sharedUrl;
+    }
+  }
+
+  /**
+   * URL that Microsoft Office Online / Google Docs Viewer can fetch.
+   * Prefer Dropbox temporary content link (dl.dropboxusercontent.com) over scl share pages.
+   */
+  async getEmbeddableUrl(sharedUrl: string): Promise<string> {
+    const url = (sharedUrl || '').trim();
+    if (!url) throw new BadRequestException('URL file kosong');
+    const apiUrl = this.toApiSharedUrl(url);
+
+    try {
+      const meta = await this.dropbox.sharingGetSharedLinkMetadata({ url: apiUrl });
+      const path =
+        (meta.result as { pathLower?: string; path_lower?: string }).pathLower ||
+        (meta.result as { path_lower?: string }).path_lower;
+      if (path) {
+        const tmp = await this.dropbox.filesGetTemporaryLink({ path });
+        const link = tmp.result?.link;
+        if (link) return link;
+      }
+    } catch (error) {
+      this.logger.warn(
+        `getEmbeddableUrl temp link failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
+    return this.toDirectUrl(url);
+  }
+
+  /**
    * ✅ Helper: Buat shared link baru atau ambil yang sudah ada.
    * Menggunakan API terbaru: sharingCreateSharedLinkWithSettings
    * (sharingCreateSharedLink sudah deprecated)

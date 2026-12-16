@@ -143,10 +143,13 @@ function dueMeta(
     };
   }
   if (partsOf(value)) {
+    const due = relativeOf(value, period, endDay);
+    // Due lintas ≥2 bulan (kuartal/tahunan) → seasonal
+    const seasonal = Math.abs(due.shift) >= 2;
     return {
-      due: relativeOf(value, period, endDay),
-      cadence: null,
-      seasonal: false,
+      due,
+      cadence: seasonal ? 'monthly' : null,
+      seasonal,
     };
   }
   return {
@@ -207,7 +210,7 @@ function parsePeople(
       continue;
     }
     const nik = nikOf(row[2]);
-    if (/^\d{8}$/.test(nik) && current?.nik !== nik) {
+    if (/^\d{8}$/.test(nik) && (!current || current.nik !== nik)) {
       current = { nik, name: text(row[3]), kpis: [] };
       people.push(current);
       kpi = null;
@@ -234,7 +237,10 @@ function parsePeople(
     if (!kpi.breakdown.includes(label)) kpi.breakdown.push(label);
     const targetText = text(row[10]) || label;
     const due = dueMeta(row[9], period, endDay);
-    if (due.seasonal) kpi.seasonal = true;
+    const start = relativeOf(row[8], period, 1);
+    // Start kuartal (shift negatif besar) juga seasonal meski due di akhir kuartal yang sama
+    const seasonal = due.seasonal || Math.abs(start.shift) >= 2 || Math.abs(due.due.shift) >= 2;
+    if (seasonal) kpi.seasonal = true;
     kpi.targets.push({
       text: targetText.slice(0, 1000),
       pointText: ringkas.slice(0, 1000),
@@ -242,10 +248,10 @@ function parsePeople(
       pointWeight: percentOf(row[7]) ?? 0,
       methodId: methodIdOf(row[13]),
       targetValue: targetValueOf(row[14]),
-      start: relativeOf(row[8], period, 1),
+      start,
       due: due.due,
-      cadence: due.cadence,
-      seasonal: due.seasonal,
+      cadence: seasonal ? due.cadence ?? 'monthly' : due.cadence,
+      seasonal,
     });
   }
   return people.filter((person) => person.kpis.length > 0);

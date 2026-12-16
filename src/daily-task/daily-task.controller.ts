@@ -10,12 +10,14 @@ import {
   Put,
   Query,
   Req,
+  Res,
+  StreamableFile,
   UploadedFiles,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
-import { Request } from 'express';
+import { Request, Response } from 'express';
 import multer from 'multer';
 import { DailyTaskService } from './daily-task.service';
 import { DailyTaskKpiService } from './daily-task-kpi.service';
@@ -128,11 +130,62 @@ export class DailyTaskController {
     }
   }
 
+  @Get('evaluator-assignments')
+  async listEvaluatorAssignments(@Req() request: AuthRequest) {
+    try {
+      const data = await this.kpiService.listEvaluatorAssignments(this.actor(request));
+      return new CommonResponse('Evaluator assignments', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Put('evaluator-assignments')
+  async saveEvaluatorAssignments(
+    @Req() request: AuthRequest,
+    @Body() body: { evaluatorNik: string; subjectNiks: string[]; active: boolean },
+  ) {
+    try {
+      const data = await this.kpiService.saveEvaluatorAssignments(this.actor(request), body);
+      return new CommonResponse('Evaluator assignments disimpan', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Patch('evaluator-assignments/:id')
+  async patchEvaluatorAssignment(
+    @Req() request: AuthRequest,
+    @Param('id') id: string,
+    @Body() body: { active: boolean },
+  ) {
+    try {
+      const data = await this.kpiService.patchEvaluatorAssignment(
+        this.actor(request),
+        id,
+        Boolean(body?.active),
+      );
+      return new CommonResponse('Evaluator assignment diubah', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
   @Get('departments')
   async departments() {
     try {
       const data = await this.dailyTaskService.departments();
       return new CommonResponse('Daily task departments', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Get('employees/search')
+  async searchEmployees(@Query('q') q: string) {
+    try {
+      const data = await this.dailyTaskService.searchEmployees(q ?? '');
+      return new CommonResponse('Employee search', HttpStatus.OK, data);
     } catch (error) {
       return handleException(error);
     }
@@ -457,6 +510,36 @@ export class DailyTaskController {
         body.slotKey,
       );
       return new CommonResponse('Keterangan disimpan', HttpStatus.OK, data);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Get('files/:fileId/content')
+  async fileContent(
+    @Req() request: AuthRequest,
+    @Param('fileId') fileId: string,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    try {
+      const file = await this.kpiService.fileContent(this.actor(request), fileId);
+      const safeName = file.filename.replace(/["\r\n]+/g, '_');
+      response.set({
+        'Content-Type': file.mimeType || 'application/octet-stream',
+        'Content-Disposition': `inline; filename="${safeName}"`,
+        'Cache-Control': 'private, max-age=60',
+      });
+      return new StreamableFile(file.buffer);
+    } catch (error) {
+      return handleException(error);
+    }
+  }
+
+  @Get('files/:fileId/embed-url')
+  async fileEmbedUrl(@Req() request: AuthRequest, @Param('fileId') fileId: string) {
+    try {
+      const data = await this.kpiService.fileEmbedUrl(this.actor(request), fileId);
+      return new CommonResponse('Embed URL', HttpStatus.OK, data);
     } catch (error) {
       return handleException(error);
     }
