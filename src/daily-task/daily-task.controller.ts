@@ -172,9 +172,25 @@ export class DailyTaskController {
   }
 
   @Get('departments')
-  async departments() {
+  async departments(@Req() request: AuthRequest) {
     try {
-      const data = await this.dailyTaskService.departments();
+      const all = await this.dailyTaskService.departments();
+      const profile = await this.kpiService.access(this.actor(request));
+      const seesAll =
+        profile.roleId === 'SUPER' || profile.roleId === 'ADMIN' || profile.kpiAdmin;
+      if (seesAll) {
+        return new CommonResponse('Daily task departments', HttpStatus.OK, all);
+      }
+      const allowed = new Set(
+        [
+          ...(profile.departmentIds ?? []),
+          profile.departmentId,
+          ...(profile.evaluatorSubjects ?? []).map((s) => s.departmentId),
+        ]
+          .map((id) => (id ?? '').trim())
+          .filter(Boolean),
+      );
+      const data = all.filter((dept) => allowed.has(dept.id.trim()));
       return new CommonResponse('Daily task departments', HttpStatus.OK, data);
     } catch (error) {
       return handleException(error);
@@ -182,8 +198,12 @@ export class DailyTaskController {
   }
 
   @Get('employees/search')
-  async searchEmployees(@Query('q') q: string) {
+  async searchEmployees(@Req() request: AuthRequest, @Query('q') q: string) {
     try {
+      const profile = await this.kpiService.access(this.actor(request));
+      if (profile.roleId !== 'SUPER' && profile.roleId !== 'ADMIN') {
+        return new CommonResponse('Employee search', HttpStatus.OK, []);
+      }
       const data = await this.dailyTaskService.searchEmployees(q ?? '');
       return new CommonResponse('Employee search', HttpStatus.OK, data);
     } catch (error) {
@@ -192,8 +212,9 @@ export class DailyTaskController {
   }
 
   @Get('departments/:id/employees')
-  async employees(@Param('id') id: string) {
+  async employees(@Req() request: AuthRequest, @Param('id') id: string) {
     try {
+      await this.kpiService.assertDepartmentVisible(this.actor(request), id);
       const data = await this.dailyTaskService.employees(id);
       return new CommonResponse('Daily task employees', HttpStatus.OK, data);
     } catch (error) {
@@ -217,9 +238,13 @@ export class DailyTaskController {
   }
 
   @Get('departments/:id/progress')
-  async progress(@Param('id') id: string, @Query('month') month: string) {
+  async progress(
+    @Req() request: AuthRequest,
+    @Param('id') id: string,
+    @Query('month') month: string,
+  ) {
     try {
-      const data = await this.kpiService.progress(id, month);
+      const data = await this.kpiService.progress(this.actor(request), id, month);
       return new CommonResponse('Daily task progress', HttpStatus.OK, data);
     } catch (error) {
       return handleException(error);
@@ -265,13 +290,14 @@ export class DailyTaskController {
 
   @Get('departments/:id/logs')
   async logs(
+    @Req() request: AuthRequest,
     @Param('id') id: string,
     @Query('nik') nik: string | undefined,
     @Query('month') month: string,
     @Query('kpiId') kpiId: string | undefined,
   ) {
     try {
-      const data = await this.kpiService.logs(id, nik, month, kpiId);
+      const data = await this.kpiService.logs(this.actor(request), id, nik, month, kpiId);
       return new CommonResponse('Daily task logs', HttpStatus.OK, data);
     } catch (error) {
       return handleException(error);
@@ -525,10 +551,14 @@ export class DailyTaskController {
     try {
       const file = await this.kpiService.fileContent(this.actor(request), fileId);
       const safeName = file.filename.replace(/["\r\n]+/g, '_');
+      const mime = (file.mimeType || '').toLowerCase();
+      const isImage = mime.startsWith('image/') && !mime.includes('svg');
+      const isPdf = mime === 'application/pdf';
       response.set({
-        'Content-Type': file.mimeType || 'application/octet-stream',
-        'Content-Disposition': `inline; filename="${safeName}"`,
+        'Content-Type': isImage || isPdf ? file.mimeType : 'application/octet-stream',
+        'Content-Disposition': `${isImage || isPdf ? 'inline' : 'attachment'}; filename="${safeName}"`,
         'Cache-Control': 'private, max-age=60',
+        'X-Content-Type-Options': 'nosniff',
       });
       return new StreamableFile(file.buffer);
     } catch (error) {

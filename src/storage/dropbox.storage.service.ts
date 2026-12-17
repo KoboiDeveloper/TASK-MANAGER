@@ -529,7 +529,10 @@ export class DropboxStorageService implements IStorageService {
       allow_download?: boolean;
     } = {
       allow_download: true,
-      requested_visibility: password ? { '.tag': 'password' } : { '.tag': 'public' },
+      // Prefer team_only; basic Dropbox accounts may reject and fall back below.
+      requested_visibility: password
+        ? { '.tag': 'password' }
+        : { '.tag': 'team_only' },
     };
 
     if (password) {
@@ -546,6 +549,22 @@ export class DropboxStorageService implements IStorageService {
       this.logger.debug(`Shared link created: ${linkResponse.result.url}`);
       return linkResponse.result.url;
     } catch (linkError: any) {
+      // Basic Dropbox often rejects team_only — retry once as public so uploads still work.
+      if (
+        !password &&
+        settings.requested_visibility?.['.tag'] === 'team_only'
+      ) {
+        try {
+          this.logger.warn(`team_only shared link rejected; retrying as public for ${filePath}`);
+          const publicLink = await this.dropbox.sharingCreateSharedLinkWithSettings({
+            path: filePath,
+            settings: { ...settings, requested_visibility: { '.tag': 'public' } },
+          });
+          return publicLink.result.url;
+        } catch {
+          // fall through to already_exists / throw below
+        }
+      }
       if (
         linkError?.error?.error?.['.tag'] === 'shared_link_already_exists' ||
         linkError?.error?.['.tag'] === 'shared_link_already_exists'

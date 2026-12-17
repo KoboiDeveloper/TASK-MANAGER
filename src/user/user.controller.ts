@@ -9,6 +9,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   Res,
   UploadedFiles,
   UseGuards,
@@ -18,6 +19,7 @@ import { UserService } from './user.service';
 import { CommonResponse } from '../common/commonResponse';
 import { handleException } from '../utils/handleException';
 import { AuthGuard } from '../security/authGuard';
+import { RolesGuard } from '../security/roles.guard';
 import { Roles } from '../security/roles.decorator';
 import { RegisterRequest } from './dto/request/registerRequest';
 import { RequestUpdateUser } from './dto/request/requestUpdateUser';
@@ -25,11 +27,11 @@ import { ResponseListUsersDto, ResponseUserContains } from './dto/response-users
 import { ChangePasswordDto } from './dto/request/requestChangePassword';
 import { OwnerGuard } from '../security/own-guard';
 import { Own } from '../security/own.decorator';
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import multer from 'multer';
 
-@UseGuards(AuthGuard)
+@UseGuards(AuthGuard, RolesGuard)
 @Controller('api/users')
 export class UserController {
   constructor(private readonly userService: UserService) {}
@@ -143,6 +145,7 @@ export class UserController {
     ),
   )
   async update(
+    @Req() request: Request & { user?: { nik?: string; roleId?: string } },
     @Param('nik') nik: string,
     @Body() requestUpdateUser: RequestUpdateUser,
     @UploadedFiles()
@@ -150,7 +153,10 @@ export class UserController {
   ) {
     try {
       const photoFile = files?.photo?.[0] || files?.file?.[0];
-      const result = await this.userService.updateUser(nik, requestUpdateUser, photoFile);
+      const result = await this.userService.updateUser(nik, requestUpdateUser, photoFile, {
+        actorNik: request.user?.nik ?? '',
+        actorRoleId: request.user?.roleId ?? '',
+      });
       return new CommonResponse('Update Successfully', HttpStatus.OK, result);
     } catch ({ message }) {
       return handleException(message as string);

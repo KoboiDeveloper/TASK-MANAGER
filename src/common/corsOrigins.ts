@@ -13,8 +13,10 @@ export function getAllowedOrigins(): string[] {
 }
 
 export function isOriginAllowed(origin?: string | null): boolean {
+  // Non-browser / same-origin proxy may omit Origin — allow.
   if (!origin) return true;
-  if (getAllowedOrigins().includes(origin) || origin.endsWith('.vercel.app')) return true;
+  // Explicit allowlist only (no wildcard *.vercel.app).
+  if (getAllowedOrigins().includes(origin)) return true;
   // Dev: FE di LAN IP (http://192.168.x.x:3000) upload langsung ke BE :1000
   try {
     const u = new URL(origin);

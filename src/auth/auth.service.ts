@@ -67,18 +67,25 @@ export class AuthService implements IAuthService {
     private pushService: PushService,
   ) {}
 
+  private mustGetEnv(key: string): string {
+    const value = this.configService.get<string>(key)?.trim();
+    if (!value) throw new Error(`Missing ENV variable: ${key}`);
+    return value;
+  }
+
   private getAccessSecret(): string {
-    return this.configService.get<string>('SECRET_KEY') || 'NAIKGAJIDONG';
+    return this.mustGetEnv('SECRET_KEY');
   }
 
   private getRefreshSecret(): string {
-    return (
-      this.configService.get<string>('REFRESH_SECRET_KEY') || `${this.getAccessSecret()}_refresh`
-    );
+    // Prefer dedicated secret; otherwise derive from access secret (never a hard-coded fallback).
+    const dedicated = this.configService.get<string>('REFRESH_SECRET_KEY')?.trim();
+    if (dedicated) return dedicated;
+    return `${this.getAccessSecret()}_refresh`;
   }
 
   private getIssuer(): string {
-    return this.configService.get<string>('ISSUER_STAMP') || 'KaryawanTalenen';
+    return this.mustGetEnv('ISSUER_STAMP');
   }
 
   private getAccessExpiresIn(): string {
@@ -481,8 +488,8 @@ export class AuthService implements IAuthService {
       { otp },
       {
         expiresIn: '15m',
-        secret: process.env.SECRET_KEY,
-        issuer: process.env.ISSUER_STAMP,
+        secret: this.getAccessSecret(),
+        issuer: this.getIssuer(),
       },
     );
 

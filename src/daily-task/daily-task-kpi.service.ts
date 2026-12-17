@@ -924,8 +924,9 @@ export class DailyTaskKpiService implements OnModuleInit {
     };
   }
 
-  async progress(departmentId: string, month: string) {
+  async progress(actorNik: string, departmentId: string, month: string) {
     this.assertMonth(month);
+    await this.assertCanViewDepartment(actorNik, departmentId);
     await this.ensureSeed();
     const employees = await this.dailyTask.employees(departmentId);
     const niks = employees.map((employee) => employee.nik.trim()).filter((nik) => nik.length === 8);
@@ -1094,7 +1095,12 @@ export class DailyTaskKpiService implements OnModuleInit {
       include: { targets: true },
     });
     if (!existing) throw new NotFoundException('KPI tidak ditemukan');
-    await this.assertCanEditKpi(actorNik, departmentId);
+    // Authorize against the KPI's real department (ignore spoofed body departmentId).
+    const ownerDept =
+      (existing.departmentId ?? '').trim() ||
+      (existing.ownerNik ? (await this.departmentOf(existing.ownerNik.trim())) ?? '' : '') ||
+      departmentId.trim();
+    await this.assertCanEditKpi(actorNik, ownerDept);
     const nik = this.assertNik(employeeNik);
     const period = this.assertMonth(month);
     const saved = await this.prisma.$transaction(async (tx) => {
@@ -1601,6 +1607,22 @@ export class DailyTaskKpiService implements OnModuleInit {
       throw new BadRequestException('Task project tidak ditemukan atau tidak bisa diakses');
     }
     const target = await this.assertTarget(targetId);
+    const kpiMeta = await this.prisma.dT_KPI.findFirst({
+      where: { targets: { some: { id: targetId } } },
+      select: { ownerNik: true, departmentId: true },
+    });
+    if (!kpiMeta) throw new NotFoundException('KPI tidak ditemukan');
+    const ownerNik = (kpiMeta.ownerNik ?? '').trim();
+    if (ownerNik) {
+      if (ownerNik !== nik) {
+        throw new ForbiddenException('Target tidak termasuk lembar KPI Anda');
+      }
+    } else {
+      const kpiDept = (kpiMeta.departmentId ?? '').trim();
+      if (kpiDept && kpiDept !== departmentId.trim()) {
+        throw new ForbiddenException('Target tidak termasuk departemen ini');
+      }
+    }
     if (
       this.isPastDue(this.targetDue(month, target)) &&
       !(await this.isReopened(targetId, nik, month))
@@ -2322,8 +2344,15 @@ export class DailyTaskKpiService implements OnModuleInit {
     return this.presentReopen(saved);
   }
 
-  async logs(departmentId: string, nik: string | undefined, month: string, kpiId: string | undefined) {
+  async logs(
+    actorNik: string,
+    departmentId: string,
+    nik: string | undefined,
+    month: string,
+    kpiId: string | undefined,
+  ) {
     this.assertMonth(month);
+    await this.assertCanViewDepartment(actorNik, departmentId);
     const kpi = kpiId?.trim();
     if (kpi && !/^[0-9a-f-]{36}$/i.test(kpi)) throw new BadRequestException('KPI tidak valid');
     const rows = await this.prisma.dT_KPI_LOG.findMany({
@@ -2739,6 +2768,32 @@ export class DailyTaskKpiService implements OnModuleInit {
     return base;
   }
 
+  private assertAllowedUpload(filename: string, mimeType?: string | null) {
+    const name = filename.toLowerCase();
+    const mime = (mimeType || '').toLowerCase();
+    const allowedExt =
+      /\.(pdf|png|jpe?g|gif|webp|doc|docx|xls|xlsx|xlsm|ppt|pptx|txt|zip)$/i.test(name);
+    const allowedMime =
+      !mime ||
+      mime.startsWith('image/') ||
+      mime === 'application/pdf' ||
+      mime.includes('officedocument') ||
+      mime.includes('msword') ||
+      mime.includes('ms-excel') ||
+      mime.includes('ms-powerpoint') ||
+      mime.includes('spreadsheet') ||
+      mime === 'text/plain' ||
+      mime === 'application/zip' ||
+      mime === 'application/x-zip-compressed' ||
+      mime === 'application/octet-stream';
+    if (!allowedExt || !allowedMime) {
+      throw new BadRequestException(`Tipe file tidak diizinkan (${filename})`);
+    }
+    if (name.endsWith('.html') || name.endsWith('.htm') || name.endsWith('.svg') || mime.includes('html') || mime.includes('svg')) {
+      throw new BadRequestException(`Tipe file tidak diizinkan (${filename})`);
+    }
+  }
+
   private async storeUploads(
     nik: string,
     month: string,
@@ -2750,6 +2805,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     for (const file of files) {
       if (!file?.buffer?.length) continue;
       const filename = (file.originalname || 'file').slice(0, 255);
+      this.assertAllowedUpload(filename, file.mimetype);
       const maxBytes = this.maxUploadBytes(departmentName, filename, file.mimetype);
       if (file.size > maxBytes) {
         const maxMb = Math.round(maxBytes / (1024 * 1024));
@@ -2911,6 +2967,27 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (!this.mayEditKpi(profile, departmentId)) {
       throw new ForbiddenException('KPI departemen ini tidak bisa diubah');
     }
+  }
+
+  /** Public wrapper for controller (employees list). */
+  async assertDepartmentVisible(actorNik: string, departmentId: string) {
+    await this.assertCanViewDepartment(actorNik, departmentId);
+  }
+
+  /** Dept overview (progress/logs/employees): own depts, wide roles, or evaluator subject dept. */
+  private async assertCanViewDepartment(actorNik: string, departmentId: string) {
+    const profile = await this.profile(actorNik);
+    const dept = departmentId.trim();
+    if (!dept) throw new ForbiddenException('Departemen tidak valid');
+    const seesAll = profile.roleId === 'SUPER' || profile.roleId === 'ADMIN' || profile.kpiAdmin;
+    if (seesAll) return profile;
+    if (profile.departmentIds.map((id) => id.trim()).includes(dept)) return profile;
+    const subjects = await this.subjectsOfEvaluator(profile.nik);
+    for (const subjectNik of subjects) {
+      const subjectDept = await this.departmentOf(subjectNik);
+      if ((subjectDept ?? '').trim() === dept) return profile;
+    }
+    throw new ForbiddenException('Departemen ini tidak bisa dilihat');
   }
 
   private async assertCanViewEmployee(

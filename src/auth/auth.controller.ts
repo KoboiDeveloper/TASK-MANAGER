@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   HttpCode,
+  HttpException,
   HttpStatus,
   Post,
   Req,
@@ -25,9 +26,34 @@ import { SetupOtpRequest } from './dto/request/setupOtpRequest';
 import { SetupPasswordRequest } from './dto/request/setupPasswordRequest';
 import { handleException } from '../utils/handleException';
 
+const AUTH_HITS = new Map<string, { n: number; reset: number }>();
+
 @Controller('api/auth')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
+
+  private clientKey(req: Request, suffix: string): string {
+    const xf = req.headers['x-forwarded-for'];
+    const ip =
+      (typeof xf === 'string' ? xf.split(',')[0]?.trim() : undefined) ||
+      req.ip ||
+      req.socket.remoteAddress ||
+      'unknown';
+    return `${ip}:${suffix}`;
+  }
+
+  private throttle(key: string, limit: number, windowMs: number) {
+    const now = Date.now();
+    const row = AUTH_HITS.get(key);
+    if (!row || row.reset < now) {
+      AUTH_HITS.set(key, { n: 1, reset: now + windowMs });
+      return;
+    }
+    row.n += 1;
+    if (row.n > limit) {
+      throw new HttpException('Terlalu banyak percobaan. Coba lagi nanti.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+  }
 
   private setAuthCookies(res: Response, tokens: LoginResponse) {
     const isProd = process.env.NODE_ENV === 'production';
@@ -65,6 +91,11 @@ export class AuthController {
     res.clearCookie('refresh_token', clearOpts);
   }
 
+  /** Cookies carry tokens; keep only non-secret fields in JSON body. */
+  private publicAuthPayload(tokens: LoginResponse) {
+    return { setupStep: tokens.setupStep ?? null };
+  }
+
   @Post('login')
   @HttpCode(HttpStatus.OK)
   async login(
@@ -73,6 +104,7 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
+      this.throttle(this.clientKey(req, 'login'), 20, 60_000);
       const ua = req.headers['user-agent'];
       const result: LoginResponse = await this.authService.validateUser(
         request,
@@ -80,7 +112,7 @@ export class AuthController {
       );
       this.setAuthCookies(res, result);
 
-      return new CommonResponse('Login Successful', HttpStatus.OK, result);
+      return new CommonResponse('Login Successful', HttpStatus.OK, this.publicAuthPayload(result));
     } catch ({ message }) {
       return handleException(message as string);
     }
@@ -94,6 +126,7 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
+      this.throttle(this.clientKey(req, 'refresh'), 60, 60_000);
       const cookieToken = (req.cookies as Record<string, string>)?.['refresh_token'];
       const headerToken =
         (req.headers['x-refresh-token'] as string) ||
@@ -111,7 +144,11 @@ export class AuthController {
       const result = await this.authService.refreshToken(tokenToVerify);
       this.setAuthCookies(res, result);
 
-      return new CommonResponse('Token refreshed successfully', HttpStatus.OK, result);
+      return new CommonResponse(
+        'Token refreshed successfully',
+        HttpStatus.OK,
+        this.publicAuthPayload(result),
+      );
     } catch (err) {
       // Clear cookies on refresh failure (e.g. reuse detected or token expired)
       this.clearAuthCookies(res);
@@ -220,10 +257,11 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
+      this.throttle(this.clientKey(request, 'setup-otp'), 10, 60_000);
       const user = request['user'] as { nik: string };
       const result = await this.authService.verifySetupOtp(user.nik, body.otp);
       this.setAuthCookies(res, result);
-      return new CommonResponse('Email terverifikasi', HttpStatus.OK, result);
+      return new CommonResponse('Email terverifikasi', HttpStatus.OK, this.publicAuthPayload(result));
     } catch ({ message }) {
       return handleException(message as string);
     }
@@ -238,18 +276,20 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
+      this.throttle(this.clientKey(request, 'setup-password'), 10, 60_000);
       const user = request['user'] as { nik: string };
       const result = await this.authService.completeSetupPassword(user.nik, body.password);
       this.setAuthCookies(res, result);
-      return new CommonResponse('Password diperbarui', HttpStatus.OK, result);
+      return new CommonResponse('Password diperbarui', HttpStatus.OK, this.publicAuthPayload(result));
     } catch ({ message }) {
       return handleException(message as string);
     }
   }
 
   @Post('forgot-password')
-  async sendOtpResetPw(@Body() request: ForgotPwRequest) {
+  async sendOtpResetPw(@Req() req: Request, @Body() request: ForgotPwRequest) {
     try {
+      this.throttle(this.clientKey(req, 'forgot'), 5, 60_000);
       const result = await this.authService.sendForgotPw(request);
       return new CommonResponse('Check your email', HttpStatus.OK, result);
     } catch ({ message }) {
@@ -258,8 +298,9 @@ export class AuthController {
   }
 
   @Post('reset-password')
-  async resetPw(@Body() request: ResetPwRequest) {
+  async resetPw(@Req() req: Request, @Body() request: ResetPwRequest) {
     try {
+      this.throttle(this.clientKey(req, 'reset'), 10, 60_000);
       const result = await this.authService.resetPw(request);
       return new CommonResponse(result, HttpStatus.OK, result);
     } catch ({ message }) {

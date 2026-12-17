@@ -12,7 +12,8 @@ export function getAllowedOrigins(): string[] {
 
 export function isOriginAllowed(origin?: string | null): boolean {
   if (!origin) return true;
-  if (getAllowedOrigins().includes(origin) || origin.endsWith('.vercel.app')) return true;
+  // Explicit allowlist only (no wildcard *.vercel.app).
+  if (getAllowedOrigins().includes(origin)) return true;
   try {
     const u = new URL(origin);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;

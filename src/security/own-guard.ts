@@ -24,10 +24,11 @@ export class OwnerGuard implements CanActivate {
 
     const request = context.switchToHttp().getRequest<RequestWithUser>();
     const userNik = request.user?.nik;
-    const userRoles = request.user?.roleId || [];
+    const roleId = request.user?.roleId;
     const paramNik = request.params?.nik;
 
-    if (userRoles.includes('SUPER')) {
+    // roleId is a string on JWT payload (not an array).
+    if (roleId === 'SUPER' || (Array.isArray(roleId) && roleId.includes('SUPER'))) {
       return true;
     }
 

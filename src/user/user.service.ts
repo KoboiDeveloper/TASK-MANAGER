@@ -255,30 +255,38 @@ export class UserService implements IuserService {
     nik: string,
     data: RequestUpdateUser,
     file?: Express.Multer.File,
+    actor?: { actorNik: string; actorRoleId: string },
   ): Promise<void> {
     const existingUser = await this.prismaService.dT_USER.findUnique({ where: { nik } });
     if (!existingUser) throw new ConflictException('User tidak ditemukan');
 
-    // pastikan role valid
-    if (!Object.values(ERole).includes(data.roleId)) {
-      throw new ConflictException('Role tidak valid');
-    }
+    const isSuper = actor?.actorRoleId === String(ERole.SUPER);
 
-    // aturan khusus untuk SUPER role
-    if (existingUser.roleId === String(ERole.SUPER) && data.roleId !== ERole.SUPER) {
-      const countSuper = await this.prismaService.dT_USER.count({
-        where: { roleId: ERole.SUPER, NOT: { nik } },
-      });
+    // Non-SUPER: profile fields only — silently ignore privilege mass-assignment.
+    let nextRoleId = existingUser.roleId;
+    let nextStatusActive = existingUser.statusActive;
+    let nextHandleWeb = existingUser.handleWeb;
+    let nextKpiAdmin = Boolean(existingUser.kpiAdmin);
 
-      if (countSuper === 0) {
-        throw new ConflictException('At least one user must retain the SUPER role.');
+    if (isSuper) {
+      if (!Object.values(ERole).includes(data.roleId)) {
+        throw new ConflictException('Role tidak valid');
       }
-    }
 
-    const getRole = await this.roleService.getOrSave(data.roleId);
+      if (existingUser.roleId === String(ERole.SUPER) && data.roleId !== ERole.SUPER) {
+        const countSuper = await this.prismaService.dT_USER.count({
+          where: { roleId: ERole.SUPER, NOT: { nik } },
+        });
+        if (countSuper === 0) {
+          throw new ConflictException('At least one user must retain the SUPER role.');
+        }
+      }
 
-    if (existingUser.roleId !== String(ERole.SUPER) && data.roleId === ERole.SUPER) {
-      data.roleId = existingUser.roleId as ERole;
+      const getRole = await this.roleService.getOrSave(data.roleId);
+      nextRoleId = getRole.id;
+      nextStatusActive = data.statusActive;
+      nextHandleWeb = data.handleWeb;
+      nextKpiAdmin = getRole.id === 'HEAD' ? Boolean(data.kpiAdmin ?? existingUser.kpiAdmin) : false;
     }
 
     const photoUpdate: string | undefined = await this.processPhotoValue(
@@ -290,21 +298,20 @@ export class UserService implements IuserService {
 
     const deptUpdate = data.departement !== undefined ? data.departement : data.departemen;
 
-    const roleChanged = existingUser.roleId !== getRole.id;
-    const deactivated = existingUser.statusActive && !data.statusActive;
+    const roleChanged = existingUser.roleId !== nextRoleId;
+    const deactivated = existingUser.statusActive && !nextStatusActive;
 
     await this.prismaService.$transaction(async (tx) => {
-      // update data user dasar
       await tx.dT_USER.update({
         where: { nik },
         data: {
           nama: data.nama,
           noTelp: data.noTelp ? data.noTelp : null,
           email: data.email ? data.email : null,
-          roleId: getRole.id,
-          statusActive: data.statusActive,
-          handleWeb: data.handleWeb,
-          kpiAdmin: getRole.id === 'HEAD' ? Boolean(data.kpiAdmin ?? existingUser.kpiAdmin) : false,
+          roleId: nextRoleId,
+          statusActive: nextStatusActive,
+          handleWeb: nextHandleWeb,
+          kpiAdmin: nextKpiAdmin,
           ...(photoUpdate !== undefined ? { photo: photoUpdate } : {}),
           ...(deptUpdate !== undefined ? { departement: deptUpdate } : {}),
           ...(data.notificationPrefs !== undefined
@@ -326,7 +333,7 @@ export class UserService implements IuserService {
       this.pushService.notifyUser(nik, {
         type: 'account.role_changed',
         title: 'Role diubah',
-        body: `Role sistem: ${getRole.id}`,
+        body: `Role sistem: ${nextRoleId}`,
         url: '/dashboard',
       });
     }
