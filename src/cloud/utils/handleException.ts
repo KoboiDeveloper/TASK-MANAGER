@@ -13,11 +13,10 @@ function extractMessage(error: unknown): string {
     return error.message || 'Request failed';
   }
   if (error && typeof error === 'object') {
-    const anyErr = error as { code?: string; message?: string };
+    const anyErr = error as { code?: string };
     if (anyErr.code === 'LIMIT_FILE_SIZE') return 'File terlalu besar untuk diunggah';
-    if (typeof anyErr.message === 'string' && anyErr.message.trim()) return anyErr.message;
   }
-  if (typeof error === 'string') return error;
+  console.error('Unhandled cloud error', error);
   return 'Internal server error';
 }
 

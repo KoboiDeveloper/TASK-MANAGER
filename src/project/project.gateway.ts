@@ -18,6 +18,8 @@ interface SocketUser {
   nik: string;
   nama: string;
   roleId?: string;
+  exp: number;
+  checkedAt: number;
 }
 
 @Injectable()
@@ -56,7 +58,15 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
   // =========================================================
 
   private async authenticateClient(client: Socket): Promise<SocketUser | null> {
-    if (client.data?.user) return client.data.user;
+    const cached = client.data?.user as SocketUser | undefined;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (cached?.nik) {
+      if (!cached.exp || cached.exp <= nowSec) {
+        client.data.user = undefined;
+        return null;
+      }
+      if (Date.now() - cached.checkedAt < 60_000) return cached;
+    }
 
     const token = this.extractToken(client);
     if (!token) return null;
@@ -65,24 +75,34 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
       const secret = this.configService.get<string>('SECRET_KEY');
       const issuer = this.configService.get<string>('ISSUER_STAMP');
 
-      const payload = await this.jwtService.verifyAsync<SocketUser>(token, {
+      const payload = await this.jwtService.verifyAsync<{
+        nik?: string;
+        nama?: string;
+        roleId?: string;
+        type?: string;
+        exp?: number;
+      }>(token, {
         secret,
         issuer: issuer || undefined,
       });
 
-      if (!payload?.nik) return null;
+      if (!payload?.nik || !payload.exp || payload.exp <= nowSec) return null;
+      if (payload.type !== 'access' && payload.type !== 'ws') return null;
 
       const userInDb = await this.prismaService.dT_USER.findUnique({
         where: { nik: payload.nik },
-        select: { statusActive: true, nama: true },
+        select: { statusActive: true, nama: true, email: true, mustChangePassword: true },
       });
 
       if (!userInDb || !userInDb.statusActive) return null;
+      if (!userInDb.email?.trim() || userInDb.mustChangePassword) return null;
 
       const user: SocketUser = {
         nik: payload.nik,
-        nama: userInDb.nama || payload.nama,
+        nama: userInDb.nama || payload.nama || '',
         roleId: payload.roleId,
+        exp: payload.exp,
+        checkedAt: Date.now(),
       };
 
       client.data.user = user;
@@ -90,6 +110,10 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
     } catch {
       return null;
     }
+  }
+
+  private inProjectRoom(client: Socket, projectId: string): boolean {
+    return client.rooms.has(`project:${projectId}`);
   }
 
   async handleConnection(client: Socket) {
@@ -127,10 +151,7 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
       return { status: 'error', message: 'Project ID is required' };
     }
 
-    let user = client.data?.user;
-    if (!user) {
-      user = await this.authenticateClient(client);
-    }
+    const user = await this.authenticateClient(client);
 
     if (!user) {
       this.logger.warn(`Join rejected: Client not authenticated (${client.id})`);
@@ -196,8 +217,13 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
     @MessageBody()
     body: { projectId?: string; viewId?: string; objects?: unknown[] },
   ) {
-    const user = (await this.authenticateClient(client)) || client.data?.user;
-    if (!user || !body?.projectId || !body?.viewId) return;
+    const user = await this.authenticateClient(client);
+    if (!user) {
+      client.disconnect(true);
+      return;
+    }
+    if (!body?.projectId || !body?.viewId) return;
+    if (!this.inProjectRoom(client, body.projectId)) return;
     if (!Array.isArray(body.objects)) return;
 
     await this.broadcastToProject(
@@ -219,8 +245,13 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
     @MessageBody()
     body: { projectId?: string; viewId?: string; x?: number; y?: number; color?: string },
   ) {
-    const user = (await this.authenticateClient(client)) || client.data?.user;
-    if (!user || !body?.projectId || !body?.viewId) return;
+    const user = await this.authenticateClient(client);
+    if (!user) {
+      client.disconnect(true);
+      return;
+    }
+    if (!body?.projectId || !body?.viewId) return;
+    if (!this.inProjectRoom(client, body.projectId)) return;
     if (typeof body.x !== 'number' || typeof body.y !== 'number') return;
     if (!Number.isFinite(body.x) || !Number.isFinite(body.y)) return;
 
@@ -245,8 +276,13 @@ export class ProjectGateway implements OnGatewayConnection, OnGatewayDisconnect 
     @ConnectedSocket() client: Socket,
     @MessageBody() body: { projectId?: string; viewId?: string },
   ) {
-    const user = (await this.authenticateClient(client)) || client.data?.user;
-    if (!user || !body?.projectId || !body?.viewId) return;
+    const user = await this.authenticateClient(client);
+    if (!user) {
+      client.disconnect(true);
+      return;
+    }
+    if (!body?.projectId || !body?.viewId) return;
+    if (!this.inProjectRoom(client, body.projectId)) return;
 
     await this.broadcastToProject(
       body.projectId,

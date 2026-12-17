@@ -433,6 +433,18 @@ export class DailyTaskKpiService implements OnModuleInit {
     const nik = this.assertNik(actorNik);
     const task = await this.findProjectTask(rawTaskId);
     const canEdit = await this.isProjectOwner(task.id_dt_project, task.project.createdBy, nik);
+    if (!canEdit) {
+      const profile = await this.profile(nik);
+      const seesAll = profile.roleId === 'SUPER' || profile.roleId === 'ADMIN';
+      const member = await this.prisma.dT_MEMBER_PROJECT.findFirst({
+        where: { projectId: task.id_dt_project, nik },
+        select: { id: true },
+      });
+      const isAssignee = task.assignees.some((a) => a.nik.trim() === nik);
+      if (!seesAll && !member && !isAssignee) {
+        throw new ForbiddenException('Task ini tidak bisa dilihat');
+      }
+    }
     const linkByNik = new Map(task.kpiLinks.map((l) => [l.assigneeNik.trim(), l]));
 
     const assignees = await Promise.all(
@@ -690,13 +702,16 @@ export class DailyTaskKpiService implements OnModuleInit {
 
   async sheet(actorNik: string, departmentId: string, nik: string, month: string) {
     this.assertMonth(month);
-    const departmentKey = departmentId.trim();
     const employeeNik = this.assertNik(nik);
     const profile = await this.profile(actorNik);
     const isEval = await this.isActiveEvaluator(profile.nik, employeeNik);
     const seesAll = profile.roleId === 'SUPER' || profile.roleId === 'ADMIN' || profile.kpiAdmin;
-    if (!seesAll && !profile.departmentIds.includes(departmentKey) && !isEval) {
-      throw new ForbiddenException('KPI departemen ini tidak bisa dilihat');
+    const subjectDept = ((await this.departmentOf(employeeNik)) || '').trim();
+    const departmentKey = subjectDept || departmentId.trim();
+    if (employeeNik !== profile.nik && !seesAll && !isEval) {
+      if (!subjectDept || !profile.departmentIds.includes(subjectDept)) {
+        throw new ForbiddenException('KPI departemen ini tidak bisa dilihat');
+      }
     }
     if (employeeNik !== profile.nik && !isEval) {
       const wideRole =
@@ -926,9 +941,15 @@ export class DailyTaskKpiService implements OnModuleInit {
 
   async progress(actorNik: string, departmentId: string, month: string) {
     this.assertMonth(month);
-    await this.assertCanViewDepartment(actorNik, departmentId);
+    const profile = await this.assertCanViewDepartment(actorNik, departmentId);
     await this.ensureSeed();
-    const employees = await this.dailyTask.employees(departmentId);
+    const roster = await this.dailyTask.employees(departmentId);
+    const allowed = this.seesWholeDepartment(profile, departmentId)
+      ? null
+      : await this.restrictedSubjectNiks(profile, roster);
+    const employees = allowed
+      ? roster.filter((employee) => allowed.has(employee.nik.trim()))
+      : roster;
     const niks = employees.map((employee) => employee.nik.trim()).filter((nik) => nik.length === 8);
     const [departmentKpis, personal] = await Promise.all([
       this.loadKpis(departmentId, null, month),
@@ -1267,6 +1288,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     if (this.isPastDue(this.targetDue(month, target)) && !reopened) {
       throw new BadRequestException('Due date target sudah lewat');
     }
+    const homeDept = await this.homeDepartmentId(nik);
     if (nextStatus === 'done') {
       const links = await this.prisma.dT_TASK_KPI_LINK.findMany({
         where: { targetId, assigneeNik: nik, month },
@@ -1301,7 +1323,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       await this.writeLog(tx, {
         actorNik,
         subjectNik: nik,
-        departmentId,
+        departmentId: homeDept,
         month,
         entityType: 'entry',
         entityId: row.id,
@@ -1315,13 +1337,13 @@ export class DailyTaskKpiService implements OnModuleInit {
     });
     if (saved.changed) {
       const name = await this.displayName(nik);
-      const supervisors = await this.supervisorsOf(departmentId, nik);
+      const supervisors = await this.supervisorsOf(homeDept, nik);
       void this.notifyUsers(
         supervisors.map((head) => head.nik),
         nik,
         'Status KPI',
         `${name} mengubah status "${targetText}" menjadi ${WORK_STATUS[nextStatus]}`,
-        this.sheetPath(departmentId, nik),
+        this.sheetPath(homeDept, nik),
         'kpi.status',
         supervisors,
       );
@@ -1466,6 +1488,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     const target = await this.assertTarget(targetId);
     const targetLabel = await this.kpiTitle(targetId);
     const notifyLabel = await this.targetText(targetId);
+    const homeDept = await this.homeDepartmentId(nik);
     const saved = await this.prisma.$transaction(async (tx) => {
       const beforeEntry = await tx.dT_KPI_ENTRY.findUnique({
         where: { targetId_nik_month: { targetId, nik, month } },
@@ -1523,7 +1546,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       await this.writeLog(tx, {
         actorNik,
         subjectNik: nik,
-        departmentId,
+        departmentId: homeDept,
         month,
         entityType: 'entry',
         entityId: entry.id,
@@ -1548,13 +1571,13 @@ export class DailyTaskKpiService implements OnModuleInit {
       return entry;
     });
     const name = await this.displayName(nik);
-    const supervisors = await this.supervisorsOf(departmentId, nik);
+    const supervisors = await this.supervisorsOf(homeDept, nik);
     void this.notifyUsers(
       supervisors.map((head) => head.nik),
       nik,
       'Tidak Ada Task Bulan Ini',
       `${name} menandai tidak ada task pada "${notifyLabel}": ${trimmed.slice(0, 160)}`,
-      this.sheetPath(departmentId, nik),
+      this.sheetPath(homeDept, nik),
       'kpi.status',
       supervisors,
     );
@@ -1638,8 +1661,9 @@ export class DailyTaskKpiService implements OnModuleInit {
     }
     const targetLabel = await this.kpiTitle(targetId);
     const notifyLabel = await this.targetText(targetId);
+    const homeDept = await this.homeDepartmentId(nik);
     const uploaded = files.length
-      ? await this.storeUploads(nik, month, files, departmentId)
+      ? await this.storeUploads(nik, month, files, homeDept)
       : [];
     const saved = await this.prisma.$transaction(async (tx) => {
       const before = await tx.dT_KPI_ENTRY.findUnique({
@@ -1737,7 +1761,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       await this.writeLog(tx, {
         actorNik,
         subjectNik: nik,
-        departmentId,
+        departmentId: homeDept,
         month,
         entityType: 'file',
         entityId: entry.id,
@@ -1752,13 +1776,13 @@ export class DailyTaskKpiService implements OnModuleInit {
       return after;
     });
     const name = await this.displayName(nik);
-    const supervisors = await this.supervisorsOf(departmentId, nik);
+    const supervisors = await this.supervisorsOf(homeDept, nik);
     void this.notifyUsers(
       supervisors.map((head) => head.nik),
       nik,
       'Submit KPI',
       `${name} mengunggah bukti untuk "${notifyLabel}"`,
-      this.sheetPath(departmentId, nik),
+      this.sheetPath(homeDept, nik),
       'kpi.status',
       supervisors,
     );
@@ -1825,7 +1849,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     const serialized = this.serializeRefs(mergedProjectIds, mergedTaskRefs);
     const extraLabel = await this.kpiTitle(targetId);
     const notifyLabel = await this.targetText(targetId);
-    const uploaded = files.length ? await this.storeUploads(nik, month, files, departmentId) : [];
+    const homeDept = await this.homeDepartmentId(nik);
+    const uploaded = files.length ? await this.storeUploads(nik, month, files, homeDept) : [];
     const saved = await this.prisma.$transaction(async (tx) => {
       if (!entry) {
         entry = await tx.dT_KPI_ENTRY.create({
@@ -1865,7 +1890,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       await this.writeLog(tx, {
         actorNik,
         subjectNik: nik,
-        departmentId,
+        departmentId: homeDept,
         month,
         entityType: 'file',
         entityId: entry.id,
@@ -1879,13 +1904,13 @@ export class DailyTaskKpiService implements OnModuleInit {
       return after;
     });
     const name = await this.displayName(nik);
-    const supervisors = await this.supervisorsOf(departmentId, nik);
+    const supervisors = await this.supervisorsOf(homeDept, nik);
     void this.notifyUsers(
       supervisors.map((head) => head.nik),
       nik,
       'File tambahan KPI',
       `${name} menambah file tambahan pada "${notifyLabel}"`,
-      this.sheetPath(departmentId, nik),
+      this.sheetPath(homeDept, nik),
       'kpi.status',
       supervisors,
     );
@@ -2185,6 +2210,7 @@ export class DailyTaskKpiService implements OnModuleInit {
     }
     const totalSlots = this.periodicSlotCount(target.cadence, month);
     const pointLabel = await this.pointLabel(targetId);
+    const homeDept = await this.homeDepartmentId(nik);
     const saved = await this.prisma.$transaction(async (tx) => {
       const entry = await tx.dT_KPI_ENTRY.upsert({
         where: { targetId_nik_month: { targetId, nik, month } },
@@ -2223,7 +2249,7 @@ export class DailyTaskKpiService implements OnModuleInit {
       await this.writeLog(tx, {
         actorNik,
         subjectNik: nik,
-        departmentId,
+        departmentId: homeDept,
         month,
         entityType: 'entry',
         entityId: entry.id,
@@ -2246,13 +2272,13 @@ export class DailyTaskKpiService implements OnModuleInit {
     });
     if (saved.completedNow) {
       const name = await this.displayName(nik);
-      const supervisors = await this.supervisorsOf(departmentId, nik);
+      const supervisors = await this.supervisorsOf(homeDept, nik);
       void this.notifyUsers(
         supervisors.map((head) => head.nik),
         nik,
         'Ceklist KPI Selesai',
         `${name} menyelesaikan seluruh ceklist "${pointLabel}" (${saved.checkedCount}/${totalSlots})`,
-        this.sheetPath(departmentId, nik),
+        this.sheetPath(homeDept, nik),
         'kpi.status',
         supervisors,
       );
@@ -2281,7 +2307,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     const latest = await this.latestReopen(targetId, nik, month);
     if (latest?.status === 'pending') throw new BadRequestException('Permohonan BA masih menunggu keputusan');
     if (latest?.status === 'approved') throw new BadRequestException('Pembukaan upload sudah disetujui');
-    const [stored] = await this.storeUploads(nik, month, [file], departmentId);
+    const homeDept = await this.homeDepartmentId(nik);
+    const [stored] = await this.storeUploads(nik, month, [file], homeDept);
     const saved = await this.prisma.dT_KPI_REOPEN.create({
       data: {
         targetId,
@@ -2295,13 +2322,13 @@ export class DailyTaskKpiService implements OnModuleInit {
     });
     const targetText = await this.targetText(targetId);
     const name = await this.displayName(nik);
-    const supervisors = await this.supervisorsOf(departmentId, nik);
+    const supervisors = await this.supervisorsOf(homeDept, nik);
     void this.notifyUsers(
       supervisors.map((head) => head.nik),
       nik,
       'Permohonan pembukaan upload KPI',
       `${name} mengajukan pembukaan upload "${targetText}"`,
-      this.sheetPath(departmentId, nik),
+      this.sheetPath(homeDept, nik),
       'kpi.status',
       supervisors,
     );
@@ -2352,15 +2379,27 @@ export class DailyTaskKpiService implements OnModuleInit {
     kpiId: string | undefined,
   ) {
     this.assertMonth(month);
-    await this.assertCanViewDepartment(actorNik, departmentId);
+    const profile = await this.assertCanViewDepartment(actorNik, departmentId);
     const kpi = kpiId?.trim();
     if (kpi && !/^[0-9a-f-]{36}$/i.test(kpi)) throw new BadRequestException('KPI tidak valid');
+    const requested = nik?.trim() ? this.assertNik(nik) : undefined;
+    const allowed = this.seesWholeDepartment(profile, departmentId)
+      ? null
+      : await this.restrictedSubjectNiks(profile, await this.dailyTask.employees(departmentId));
+    if (requested && allowed && !allowed.has(requested)) {
+      throw new ForbiddenException('KPI karyawan ini tidak bisa dilihat');
+    }
+    if (allowed && !requested && allowed.size === 0) return [];
     const rows = await this.prisma.dT_KPI_LOG.findMany({
       where: {
         departmentId,
         month,
         ...(kpi ? { kpiId: kpi } : {}),
-        ...(nik?.trim() ? { subjectNik: this.assertNik(nik) } : {}),
+        ...(requested
+          ? { subjectNik: requested }
+          : allowed
+            ? { subjectNik: { in: [...allowed] } }
+            : {}),
       },
       orderBy: { createdAt: 'desc' },
       take: 100,
@@ -2974,6 +3013,63 @@ export class DailyTaskKpiService implements OnModuleInit {
     await this.assertCanViewDepartment(actorNik, departmentId);
   }
 
+  /**
+   * SUPER, ADMIN, kpiAdmin, and a department-wide viewer of this department
+   * (HEAD / teamMode department whose departmentIds include it) see every subject.
+   * A HEAD who only reaches another department through an evaluator assignment does not.
+   */
+  private seesWholeDepartment(
+    profile: {
+      roleId: string
+      kpiAdmin: boolean
+      departmentIds: string[]
+      teamMode: 'department' | 'subordinates' | 'none'
+    },
+    departmentId: string,
+  ) {
+    if (profile.roleId === 'SUPER' || profile.roleId === 'ADMIN' || profile.kpiAdmin) return true;
+    const dept = departmentId.trim();
+    return (
+      profile.teamMode === 'department' &&
+      profile.departmentIds.some((id) => id.trim() === dept)
+    );
+  }
+
+  /** Self, subordinates when that is the team mode, plus assigned evaluator subjects on this roster. */
+  private async restrictedSubjectNiks(
+    profile: {
+      nik: string
+      position: string
+      teamMode: 'department' | 'subordinates' | 'none'
+    },
+    employees: { nik: string; position: string }[],
+  ) {
+    const allowed = new Set<string>();
+    const self = profile.nik.trim();
+    const actorRank = this.pangkatRank(profile.position);
+    for (const employee of employees) {
+      const nik = employee.nik.trim();
+      if (!/^\d{8}$/.test(nik)) continue;
+      if (nik === self) {
+        allowed.add(nik);
+        continue;
+      }
+      if (
+        profile.teamMode === 'subordinates' &&
+        this.pangkatRank(employee.position) > actorRank
+      ) {
+        allowed.add(nik);
+      }
+    }
+    const subjects = await this.subjectsOfEvaluator(self);
+    if (!subjects.length) return allowed;
+    const roster = new Set(employees.map((employee) => employee.nik.trim()));
+    for (const subject of subjects) {
+      if (roster.has(subject)) allowed.add(subject);
+    }
+    return allowed;
+  }
+
   /** Dept overview (progress/logs/employees): own depts, wide roles, or evaluator subject dept. */
   private async assertCanViewDepartment(actorNik: string, departmentId: string) {
     const profile = await this.profile(actorNik);
@@ -2999,11 +3095,12 @@ export class DailyTaskKpiService implements OnModuleInit {
     const subject = employeeNik.trim();
     if (await this.isActiveEvaluator(profile.nik, subject)) return;
     const seesAll = profile.roleId === 'SUPER' || profile.roleId === 'ADMIN' || profile.kpiAdmin;
-    const dept = (departmentId ?? '').trim();
-    if (!seesAll && dept && !profile.departmentIds.includes(dept)) {
+    if (subject === profile.nik) return;
+    const dept =
+      ((await this.departmentOf(subject)) ?? '').trim() || (departmentId ?? '').trim();
+    if (!seesAll && (!dept || !profile.departmentIds.includes(dept))) {
       throw new ForbiddenException('File KPI ini tidak bisa dilihat');
     }
-    if (subject === profile.nik) return;
     const wideRole =
       profile.roleId === 'HEAD' ||
       profile.roleId === 'SUPER' ||
@@ -3055,8 +3152,8 @@ export class DailyTaskKpiService implements OnModuleInit {
     departmentId: string,
     subjectNik: string,
   ) {
-    const dept = departmentId.trim();
     const subject = subjectNik.trim();
+    const dept = ((await this.departmentOf(subject)) || '').trim() || departmentId.trim();
     if (!dept || !subject) return false;
     if (profile.roleId === 'SUPER' || profile.roleId === 'ADMIN') return true;
     const assignedEvaluator = await this.activeEvaluatorOf(subject);
@@ -3111,6 +3208,10 @@ export class DailyTaskKpiService implements OnModuleInit {
       );
       return [];
     }
+  }
+
+  private async homeDepartmentId(nik: string) {
+    return (await this.departmentOf(nik)) || '';
   }
 
   private async departmentOf(nik: string) {

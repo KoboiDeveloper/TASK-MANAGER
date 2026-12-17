@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import webpush from 'web-push';
@@ -8,6 +8,28 @@ import { ChatEvents } from '../chat/chat.events';
 import { isPushAllowed, PushPayload } from './push.types';
 
 const REALTIME_EVENT = 'notification:push';
+
+const PUSH_ENDPOINT_HOSTS = new Set([
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'updates.push.services.mozilla.com',
+  'web.push.apple.com',
+]);
+
+function isAllowedPushEndpoint(endpoint: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  if (url.port && url.port !== '443') return false;
+  const host = url.hostname.toLowerCase();
+  if (PUSH_ENDPOINT_HOSTS.has(host)) return true;
+  return host.endsWith('.notify.windows.com') && host !== '.notify.windows.com';
+}
 
 @Injectable()
 export class PushService implements OnModuleInit {
@@ -48,24 +70,44 @@ export class PushService implements OnModuleInit {
     nik: string,
     input: { endpoint: string; p256dh: string; auth: string; userAgent?: string },
   ) {
-    const endpointHash = PushService.hashEndpoint(input.endpoint);
-    await this.prisma.dT_PUSH_SUBSCRIPTION.upsert({
-      where: { endpointHash },
-      create: {
-        nik,
-        endpoint: input.endpoint,
-        endpointHash,
-        p256dh: input.p256dh,
-        auth: input.auth,
-        userAgent: input.userAgent?.slice(0, 500) ?? null,
-      },
-      update: {
-        nik,
-        endpoint: input.endpoint,
-        p256dh: input.p256dh,
-        auth: input.auth,
-        userAgent: input.userAgent?.slice(0, 500) ?? null,
-      },
+    const endpoint = input.endpoint.trim();
+    if (endpoint.length > 2048) {
+      throw new BadRequestException('Alamat push terlalu panjang');
+    }
+    if (!isAllowedPushEndpoint(endpoint)) {
+      throw new BadRequestException('Alamat push tidak didukung');
+    }
+    const endpointHash = PushService.hashEndpoint(endpoint);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.dT_PUSH_SUBSCRIPTION.upsert({
+        where: { endpointHash },
+        create: {
+          nik,
+          endpoint,
+          endpointHash,
+          p256dh: input.p256dh,
+          auth: input.auth,
+          userAgent: input.userAgent?.slice(0, 500) ?? null,
+        },
+        update: {
+          nik,
+          endpoint,
+          p256dh: input.p256dh,
+          auth: input.auth,
+          userAgent: input.userAgent?.slice(0, 500) ?? null,
+        },
+      });
+      const rows = await tx.dT_PUSH_SUBSCRIPTION.findMany({
+        where: { nik },
+        orderBy: { updatedAt: 'desc' },
+        select: { id: true },
+      });
+      const extra = rows.slice(2);
+      if (extra.length) {
+        await tx.dT_PUSH_SUBSCRIPTION.deleteMany({
+          where: { id: { in: extra.map((row) => row.id) } },
+        });
+      }
     });
     return { ok: true };
   }
@@ -145,7 +187,11 @@ export class PushService implements OnModuleInit {
 
     if (!this.ready) return;
 
-    const subs = await this.prisma.dT_PUSH_SUBSCRIPTION.findMany({ where: { nik } });
+    const subs = await this.prisma.dT_PUSH_SUBSCRIPTION.findMany({
+      where: { nik },
+      orderBy: { updatedAt: 'desc' },
+      take: 2,
+    });
     if (!subs.length) return;
 
     const body = JSON.stringify({
@@ -161,9 +207,14 @@ export class PushService implements OnModuleInit {
     await Promise.all(
       subs.map(async (sub) => {
         try {
+          const endpoint = sub.endpoint.trim();
+          if (!isAllowedPushEndpoint(endpoint)) {
+            this.logger.warn(`push endpoint ditolak untuk ${nik}`);
+            return;
+          }
           await webpush.sendNotification(
             {
-              endpoint: sub.endpoint,
+              endpoint,
               keys: { p256dh: sub.p256dh, auth: sub.auth },
             },
             body,

@@ -3,9 +3,11 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'crypto';
-import { mkdir, rename, readFile, unlink, writeFile } from 'fs/promises';
+import { mkdir, readdir, rename, readFile, unlink, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { PrismaService } from '../prisma/prisma.service';
@@ -86,7 +88,7 @@ export type MessageSummary = {
 };
 
 @Injectable()
-export class MailboxService {
+export class MailboxService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MailboxService.name);
 
   /** Staged Gmail uploads (aid → disk path). Cleared after send. */
@@ -98,10 +100,18 @@ export class MailboxService {
       filename: string;
       contentType: string;
       size: number;
+      stagedAt: number;
     }
   >();
 
+  private gmailStageSweep?: ReturnType<typeof setInterval>;
+
   static readonly GMAIL_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+  static readonly GMAIL_STAGE_USER_FILES = 20;
+  static readonly GMAIL_STAGE_USER_BYTES = 100 * 1024 * 1024;
+  static readonly GMAIL_STAGE_GLOBAL_BYTES = 1024 * 1024 * 1024;
+  static readonly GMAIL_STAGE_TTL_MS = 24 * 60 * 60 * 1000;
+  private static readonly GMAIL_STAGE_SWEEP_MS = 15 * 60 * 1000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -114,6 +124,23 @@ export class MailboxService {
     private readonly amsDrive: DriveService,
     private readonly cloudPrisma: CloudPrismaService,
   ) {}
+
+  async onModuleInit() {
+    const removed = await this.clearOrphanGmailStages();
+    if (removed) {
+      this.logger.log(`Menghapus ${removed} lampiran Gmail yang tertinggal`);
+    }
+    if (this.gmailStageSweep) clearInterval(this.gmailStageSweep);
+    this.gmailStageSweep = setInterval(
+      () => this.dropExpiredGmailStaged(),
+      MailboxService.GMAIL_STAGE_SWEEP_MS,
+    );
+    this.gmailStageSweep.unref();
+  }
+
+  onModuleDestroy() {
+    if (this.gmailStageSweep) clearInterval(this.gmailStageSweep);
+  }
 
   async getStatus(nik: string) {
     const merged = await this.listMergedAccounts(nik);
@@ -990,16 +1017,29 @@ export class MailboxService {
     dto: SendMessageDto,
   ): Promise<GmailAttachmentInput[]> {
     const out: GmailAttachmentInput[] = [];
-    const aids = (dto.attachmentAids || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const maxBytes = MailboxService.GMAIL_MAX_ATTACHMENT_BYTES;
+    let total = 0;
+    const tooLarge = () =>
+      new BadRequestException(
+        'Total lampiran Gmail maksimal 25 MB (batas pesan Gmail)',
+      );
+    const aids = [
+      ...new Set(
+        (dto.attachmentAids || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ];
     for (const aid of aids) {
       const staged = this.gmailStaged.get(aid);
       if (!staged || staged.nik !== nik.trim()) {
         throw new BadRequestException(`Lampiran Gmail tidak ditemukan: ${aid}`);
       }
+      if (total + staged.size > maxBytes) throw tooLarge();
       const buf = await readFile(staged.path);
+      total += buf.length;
+      if (total > maxBytes) throw tooLarge();
       out.push({
         filename: staged.filename,
         contentType: staged.contentType,
@@ -1007,10 +1047,14 @@ export class MailboxService {
       });
     }
 
-    const parts = (dto.attachmentParts || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const parts = [
+      ...new Set(
+        (dto.attachmentParts || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ];
     const sourceId = (dto.draftId || dto.inReplyTo || '').trim();
     if (parts.length && !sourceId) {
       throw new BadRequestException(
@@ -1018,7 +1062,10 @@ export class MailboxService {
       );
     }
     for (const part of parts) {
+      if (total >= maxBytes) throw tooLarge();
       const file = await this.gmail.downloadAttachment(accessToken, sourceId, part);
+      total += file.data.length;
+      if (total > maxBytes) throw tooLarge();
       out.push({
         filename: this.safeCloudFilename(undefined, part, 'application/octet-stream'),
         contentType: 'application/octet-stream',
@@ -1026,15 +1073,6 @@ export class MailboxService {
       });
     }
 
-    const total = out.reduce(
-      (n, a) => n + Buffer.from(a.contentBase64, 'base64').length,
-      0,
-    );
-    if (total > MailboxService.GMAIL_MAX_ATTACHMENT_BYTES) {
-      throw new BadRequestException(
-        'Total lampiran Gmail maksimal 25 MB (batas pesan Gmail)',
-      );
-    }
     return out;
   }
 
@@ -1071,6 +1109,112 @@ export class MailboxService {
       this.gmailStaged.delete(aid);
       void unlink(staged.path).catch(() => undefined);
     }
+  }
+
+  private gmailStageRoot() {
+    return join(tmpdir(), 'mailbox-gmail-att');
+  }
+
+  private dropExpiredGmailStaged() {
+    const cutoff = Date.now() - MailboxService.GMAIL_STAGE_TTL_MS;
+    for (const [aid, staged] of this.gmailStaged) {
+      if (staged.stagedAt > cutoff) continue;
+      this.gmailStaged.delete(aid);
+      void unlink(staged.path).catch(() => undefined);
+    }
+  }
+
+  private assertGmailStageRoom(nik: string, size: number) {
+    this.dropExpiredGmailStaged();
+    const userNik = nik.trim();
+    let userCount = 0;
+    let userBytes = 0;
+    let globalBytes = 0;
+    for (const staged of this.gmailStaged.values()) {
+      globalBytes += staged.size;
+      if (staged.nik !== userNik) continue;
+      userCount += 1;
+      userBytes += staged.size;
+    }
+    if (
+      userCount >= MailboxService.GMAIL_STAGE_USER_FILES ||
+      userBytes + size > MailboxService.GMAIL_STAGE_USER_BYTES
+    ) {
+      throw new BadRequestException(
+        'Terlalu banyak lampiran Gmail yang belum dikirim. Kirim pesan dulu atau tunggu 24 jam.',
+      );
+    }
+    if (globalBytes + size > MailboxService.GMAIL_STAGE_GLOBAL_BYTES) {
+      throw new BadRequestException('Antrean lampiran Gmail sedang penuh. Coba lagi nanti.');
+    }
+  }
+
+  private trackGmailStaged(entry: {
+    aid: string;
+    nik: string;
+    path: string;
+    filename: string;
+    contentType: string;
+    size: number;
+  }) {
+    this.assertGmailStageRoom(entry.nik, entry.size);
+    this.gmailStaged.set(entry.aid, {
+      nik: entry.nik.trim(),
+      path: entry.path,
+      filename: entry.filename,
+      contentType: entry.contentType,
+      size: entry.size,
+      stagedAt: Date.now(),
+    });
+  }
+
+  /** Files left under the stage dir after a restart are unreachable: the aid map is empty. */
+  private async clearOrphanGmailStages() {
+    const live = new Set([...this.gmailStaged.values()].map((staged) => staged.path));
+    const root = this.gmailStageRoot();
+    let removed = 0;
+    let users;
+    try {
+      users = await readdir(root, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      this.logger.warn(
+        `Gagal membaca sisa lampiran Gmail: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 0;
+    }
+    for (const user of users) {
+      if (user.isSymbolicLink()) continue;
+      const userDir = join(root, user.name);
+      if (!user.isDirectory()) {
+        if (live.has(userDir)) continue;
+        try {
+          await unlink(userDir);
+          removed += 1;
+        } catch {
+          /* already gone */
+        }
+        continue;
+      }
+      let names: string[] = [];
+      try {
+        names = await readdir(userDir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) continue;
+        const path = join(userDir, name);
+        if (live.has(path)) continue;
+        try {
+          await unlink(path);
+          removed += 1;
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+    return removed;
   }
 
   /**
@@ -1514,22 +1658,28 @@ export class MailboxService {
       try {
         this.throwIfUploadAborted(options?.signal);
         const aid = `gma-${randomUUID()}`;
-        const dir = join(tmpdir(), 'mailbox-gmail-att', nik.trim());
+        const dir = join(this.gmailStageRoot(), nik.trim());
         await mkdir(dir, { recursive: true });
         const dest = join(dir, aid);
-        if (file.path) {
-          await rename(file.path, dest);
-          (file as { path?: string }).path = undefined;
-        } else {
-          await writeFile(dest, await this.readUploadBuffer(file));
+        try {
+          if (file.path) {
+            await rename(file.path, dest);
+            (file as { path?: string }).path = undefined;
+          } else {
+            await writeFile(dest, await this.readUploadBuffer(file));
+          }
+          this.trackGmailStaged({
+            aid,
+            nik,
+            path: dest,
+            filename,
+            contentType: mime,
+            size: file.size,
+          });
+        } catch (error) {
+          await unlink(dest).catch(() => undefined);
+          throw error;
         }
-        this.gmailStaged.set(aid, {
-          nik: nik.trim(),
-          path: dest,
-          filename,
-          contentType: mime,
-          size: file.size,
-        });
         return {
           via: 'gmail' as const,
           aid,
@@ -1854,16 +2004,40 @@ export class MailboxService {
     }
 
     const mime = String(meta.mimeType || '');
+    const googleApps = mime.startsWith('application/vnd.google-apps.');
+    if (googleApps && !MailboxService.googleAppsShareable(mime)) {
+      throw new BadRequestException(
+        'Tipe Google Drive ini tidak bisa disimpan ke AMS Drive',
+      );
+    }
+
+    const cloudUser = await this.cloudPrisma.dT_USER.findUnique({
+      where: { nik: nik.trim() },
+      select: { nik: true, statusActive: true },
+    });
+    if (!cloudUser?.statusActive) {
+      throw new BadRequestException(
+        'Hubungkan AMS Drive dulu (menu Cloud) untuk menyimpan file',
+      );
+    }
+
+    const reported = Number(meta.size);
+    const sizeKnown = Number.isSafeInteger(reported) && reported > 0;
+    if (sizeKnown && reported > MailboxService.MAX_ATTACHMENT_BYTES) {
+      throw new BadRequestException('Lampiran maksimal 2GB');
+    }
+    if (sizeKnown) {
+      const quota = await this.amsDrive.getQuota(nik);
+      if (BigInt(quota.usedBytes) + BigInt(reported) > BigInt(quota.limitBytes)) {
+        throw new BadRequestException('Kuota AMS Drive penuh');
+      }
+    }
+
     let buffer: Buffer;
     let filename = meta.name;
     let contentType = mime || 'application/octet-stream';
 
-    if (mime.startsWith('application/vnd.google-apps.')) {
-      if (!MailboxService.googleAppsShareable(mime)) {
-        throw new BadRequestException(
-          'Tipe Google Drive ini tidak bisa disimpan ke AMS Drive',
-        );
-      }
+    if (googleApps) {
       buffer = await this.gmailDrive.exportFile(
         accessToken,
         trimmedId,
@@ -1881,16 +2055,6 @@ export class MailboxService {
     }
     if (buffer.length > MailboxService.MAX_ATTACHMENT_BYTES) {
       throw new BadRequestException('Lampiran maksimal 2GB');
-    }
-
-    const cloudUser = await this.cloudPrisma.dT_USER.findUnique({
-      where: { nik: nik.trim() },
-      select: { nik: true, statusActive: true },
-    });
-    if (!cloudUser?.statusActive) {
-      throw new BadRequestException(
-        'Hubungkan AMS Drive dulu (menu Cloud) untuk menyimpan file',
-      );
     }
 
     const multerLike = {
@@ -1941,6 +2105,15 @@ export class MailboxService {
     }
     const trimmedId = fileId.trim();
     const ctx = await this.resolveMailboxContext(nik);
+    const cloudUser = await this.cloudPrisma.dT_USER.findUnique({
+      where: { nik: nik.trim() },
+      select: { statusActive: true },
+    });
+    if (!cloudUser?.statusActive) {
+      throw new BadRequestException(
+        'Hubungkan AMS Drive dulu (menu Cloud) untuk menyimpan file',
+      );
+    }
 
     await this.amsDrive.assertAccess(nik, trimmedId, 'FILE', false);
     const file = await this.cloudPrisma.dT_FILE.findUnique({
@@ -2139,17 +2312,23 @@ export class MailboxService {
 
     if (ctx.provider === 'gmail') {
       const aid = `gma-${randomUUID()}`;
-      const dir = join(tmpdir(), 'mailbox-gmail-att', nik.trim());
+      const dir = join(this.gmailStageRoot(), nik.trim());
       await mkdir(dir, { recursive: true });
       const dest = join(dir, aid);
-      await writeFile(dest, input.buffer);
-      this.gmailStaged.set(aid, {
-        nik: nik.trim(),
-        path: dest,
-        filename,
-        contentType: mime,
-        size,
-      });
+      try {
+        await writeFile(dest, input.buffer);
+        this.trackGmailStaged({
+          aid,
+          nik,
+          path: dest,
+          filename,
+          contentType: mime,
+          size,
+        });
+      } catch (error) {
+        await unlink(dest).catch(() => undefined);
+        throw error;
+      }
       return {
         via: 'gmail' as const,
         aid,

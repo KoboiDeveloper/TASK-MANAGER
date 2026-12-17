@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -225,7 +226,21 @@ export class UserService {
     return { total: rows.length, created, updated, skipped };
   }
 
-  async create(data: RegisterRequest) {
+  private assertCanManageSuper(
+    actorRoleId: string | undefined,
+    targetRoleId?: string | null,
+    nextRoleId?: string | null,
+  ) {
+    if ((actorRoleId || '').trim() === ERole.SUPER) return;
+    const touchesSuper =
+      (targetRoleId || '').trim() === ERole.SUPER || (nextRoleId || '').trim() === ERole.SUPER;
+    if (touchesSuper) {
+      throw new ForbiddenException('Hanya SUPER yang bisa mengelola akun SUPER');
+    }
+  }
+
+  async create(data: RegisterRequest, actorRoleId?: string) {
+    this.assertCanManageSuper(actorRoleId, undefined, data.roleId);
     const existing = await this.prisma.dT_USER.findUnique({ where: { nik: data.nik } });
     if (existing) throw new ConflictException('User already exists');
     if (!Object.values(ERole).includes(data.roleId as ERole)) {
@@ -281,9 +296,11 @@ export class UserService {
       departement?: string;
       nama?: string;
     },
+    actorRoleId?: string,
   ) {
     const user = await this.prisma.dT_USER.findUnique({ where: { nik } });
     if (!user) throw new NotFoundException('User not found');
+    this.assertCanManageSuper(actorRoleId, user.roleId, data.roleId);
 
     if (data.roleId && !Object.values(ERole).includes(data.roleId as ERole)) {
       throw new ConflictException('Invalid role');
@@ -337,9 +354,11 @@ export class UserService {
     nik: string,
     password: string,
     requirePasswordChange = true,
+    actorRoleId?: string,
   ) {
     const user = await this.prisma.dT_USER.findUnique({ where: { nik } });
     if (!user) throw new NotFoundException('User not found');
+    this.assertCanManageSuper(actorRoleId, user.roleId);
     if (!password?.trim()) throw new BadRequestException('Password tidak boleh kosong');
 
     const hashed = encodePassword(password.trim());

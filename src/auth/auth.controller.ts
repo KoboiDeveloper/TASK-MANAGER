@@ -25,35 +25,11 @@ import { SetupEmailRequest } from './dto/request/setupEmailRequest';
 import { SetupOtpRequest } from './dto/request/setupOtpRequest';
 import { SetupPasswordRequest } from './dto/request/setupPasswordRequest';
 import { handleException } from '../utils/handleException';
-
-const AUTH_HITS = new Map<string, { n: number; reset: number }>();
+import { clientAddress, throttleKey } from '../common/authThrottle';
 
 @Controller('api/auth')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
-
-  private clientKey(req: Request, suffix: string): string {
-    const xf = req.headers['x-forwarded-for'];
-    const ip =
-      (typeof xf === 'string' ? xf.split(',')[0]?.trim() : undefined) ||
-      req.ip ||
-      req.socket.remoteAddress ||
-      'unknown';
-    return `${ip}:${suffix}`;
-  }
-
-  private throttle(key: string, limit: number, windowMs: number) {
-    const now = Date.now();
-    const row = AUTH_HITS.get(key);
-    if (!row || row.reset < now) {
-      AUTH_HITS.set(key, { n: 1, reset: now + windowMs });
-      return;
-    }
-    row.n += 1;
-    if (row.n > limit) {
-      throw new HttpException('Terlalu banyak percobaan. Coba lagi nanti.', HttpStatus.TOO_MANY_REQUESTS);
-    }
-  }
 
   private setAuthCookies(res: Response, tokens: LoginResponse) {
     const isProd = process.env.NODE_ENV === 'production';
@@ -104,7 +80,9 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
-      this.throttle(this.clientKey(req, 'login'), 20, 60_000);
+      const nik = request.nik?.trim() || 'unknown';
+      throttleKey(`tm-login:${nik}`, 10, 60_000);
+      throttleKey(`tm-login-ip:${clientAddress(req)}`, 30, 60_000);
       const ua = req.headers['user-agent'];
       const result: LoginResponse = await this.authService.validateUser(
         request,
@@ -113,8 +91,9 @@ export class AuthController {
       this.setAuthCookies(res, result);
 
       return new CommonResponse('Login Successful', HttpStatus.OK, this.publicAuthPayload(result));
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
+      return handleException(err);
     }
   }
 
@@ -126,7 +105,7 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
-      this.throttle(this.clientKey(req, 'refresh'), 60, 60_000);
+      throttleKey(`tm-refresh:${clientAddress(req)}`, 60, 60_000);
       const cookieToken = (req.cookies as Record<string, string>)?.['refresh_token'];
       const headerToken =
         (req.headers['x-refresh-token'] as string) ||
@@ -150,12 +129,13 @@ export class AuthController {
         this.publicAuthPayload(result),
       );
     } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
       // Clear cookies on refresh failure (e.g. reuse detected or token expired)
       this.clearAuthCookies(res);
       if (err instanceof UnauthorizedException || err?.status === 401) {
         throw err;
       }
-      return handleException((err as Error).message);
+      return handleException(err);
     }
   }
 
@@ -187,8 +167,8 @@ export class AuthController {
         HttpStatus.OK,
         'Logged out successfully',
       );
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -241,10 +221,13 @@ export class AuthController {
   async setupEmail(@Req() request: Request, @Body() body: SetupEmailRequest) {
     try {
       const user = request['user'] as { nik: string };
+      throttleKey(`tm-setup-email:${user.nik}`, 5, 60_000);
+      throttleKey(`tm-setup-email-ip:${clientAddress(request)}`, 20, 60_000);
       const result = await this.authService.sendSetupEmail(user.nik, body.email);
       return new CommonResponse(result, HttpStatus.OK, result);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
+      return handleException(err);
     }
   }
 
@@ -257,13 +240,14 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
-      this.throttle(this.clientKey(request, 'setup-otp'), 10, 60_000);
       const user = request['user'] as { nik: string };
+      throttleKey(`tm-setup-otp:${user.nik}`, 10, 60_000);
       const result = await this.authService.verifySetupOtp(user.nik, body.otp);
       this.setAuthCookies(res, result);
       return new CommonResponse('Email terverifikasi', HttpStatus.OK, this.publicAuthPayload(result));
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
+      return handleException(err);
     }
   }
 
@@ -276,35 +260,39 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
-      this.throttle(this.clientKey(request, 'setup-password'), 10, 60_000);
       const user = request['user'] as { nik: string };
+      throttleKey(`tm-setup-password:${user.nik}`, 10, 60_000);
       const result = await this.authService.completeSetupPassword(user.nik, body.password);
       this.setAuthCookies(res, result);
       return new CommonResponse('Password diperbarui', HttpStatus.OK, this.publicAuthPayload(result));
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
+      return handleException(err);
     }
   }
 
   @Post('forgot-password')
   async sendOtpResetPw(@Req() req: Request, @Body() request: ForgotPwRequest) {
     try {
-      this.throttle(this.clientKey(req, 'forgot'), 5, 60_000);
+      throttleKey(`tm-forgot:${request.email?.trim().toLowerCase() || 'unknown'}`, 5, 60_000);
       const result = await this.authService.sendForgotPw(request);
       return new CommonResponse('Check your email', HttpStatus.OK, result);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
+      return handleException(err);
     }
   }
 
   @Post('reset-password')
   async resetPw(@Req() req: Request, @Body() request: ResetPwRequest) {
     try {
-      this.throttle(this.clientKey(req, 'reset'), 10, 60_000);
+      throttleKey(`tm-reset:${clientAddress(req)}`, 20, 60_000);
+      throttleKey(`tm-reset-otp:${request.otp?.trim() || 'unknown'}`, 5, 15 * 60_000);
       const result = await this.authService.resetPw(request);
       return new CommonResponse(result, HttpStatus.OK, result);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
+      return handleException(err);
     }
   }
 }

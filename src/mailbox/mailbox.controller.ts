@@ -23,6 +23,7 @@ import { tmpdir } from 'os';
 import { extname } from 'path';
 import type { Request, Response } from 'express';
 import { AuthGuard } from '../security/authGuard';
+import { safeContentHeaders } from '../common/safeContentHeaders';
 import { CommonResponse } from '../common/commonResponse';
 import { handleException } from '../utils/handleException';
 import { MailboxService } from './mailbox.service';
@@ -500,15 +501,7 @@ export class MailboxController {
     try {
       if (!part?.trim()) throw new BadRequestException('part wajib');
       const file = await this.mailbox.downloadAttachment(req.user!.nik, messageId, part);
-      res.setHeader('Content-Type', file.contentType || 'application/octet-stream');
-      const isInline = file.contentType?.startsWith('image/') || file.contentType?.startsWith('text/');
-      const disposition = downloadQuery === '1' || !isInline ? 'attachment' : 'inline';
-      if (file.filename) {
-        res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(file.filename)}"`);
-      } else {
-        res.setHeader('Content-Disposition', disposition);
-      }
-      res.send(file.buffer);
+      this.sendAttachment(res, file, downloadQuery);
     } catch (e) {
       res.status(400).json(handleException(e));
     }
@@ -524,17 +517,26 @@ export class MailboxController {
   ) {
     try {
       const file = await this.mailbox.downloadAttachment(req.user!.nik, messageId, part);
-      res.setHeader('Content-Type', file.contentType || 'application/octet-stream');
-      const isInline = file.contentType?.startsWith('image/') || file.contentType?.startsWith('text/');
-      const disposition = downloadQuery === '1' || !isInline ? 'attachment' : 'inline';
-      if (file.filename) {
-        res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(file.filename)}"`);
-      } else {
-        res.setHeader('Content-Disposition', disposition);
-      }
-      res.send(file.buffer);
+      this.sendAttachment(res, file, downloadQuery);
     } catch (e) {
       res.status(400).json(handleException(e));
     }
+  }
+
+  private sendAttachment(
+    res: Response,
+    file: { contentType?: string; filename?: string; buffer: Buffer },
+    downloadQuery: string,
+  ) {
+    const headers = safeContentHeaders(file.contentType, file.filename || 'attachment');
+    const disposition =
+      downloadQuery === '1'
+        ? headers.disposition.replace(/^inline/, 'attachment')
+        : headers.disposition;
+    res.setHeader('Content-Type', headers.contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Disposition', disposition);
+    res.send(file.buffer);
   }
 }

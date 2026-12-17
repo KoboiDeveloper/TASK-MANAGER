@@ -21,8 +21,15 @@ export class ShareService {
     private pushService: PushService,
   ) {}
 
+  private async assertOwner(nik: string, itemId: string, itemType: 'FILE' | 'FOLDER') {
+    const access = await this.driveService.assertAccess(nik, itemId, itemType, false);
+    if (access.ownerNik.trim() !== nik.trim()) {
+      throw new ForbiddenException('Hanya pemilik yang bisa mengelola share');
+    }
+  }
+
   async listShares(nik: string, itemId: string, itemType: 'FILE' | 'FOLDER') {
-    await this.driveService.assertAccess(nik, itemId, itemType, true);
+    await this.assertOwner(nik, itemId, itemType);
     const shares = await this.prisma.dT_SHARE.findMany({
       where: { itemId, itemType },
       include: {
@@ -45,7 +52,7 @@ export class ShareService {
     targetNik: string,
     permission: 'VIEW' | 'EDIT',
   ) {
-    await this.driveService.assertAccess(nik, itemId, itemType, true);
+    await this.assertOwner(nik, itemId, itemType);
     if (targetNik === nik) throw new BadRequestException('Cannot share with yourself');
 
     const target = await this.prisma.dT_USER.findUnique({ where: { nik: targetNik } });
@@ -118,7 +125,7 @@ export class ShareService {
   async removeShare(nik: string, shareId: string) {
     const share = await this.prisma.dT_SHARE.findUnique({ where: { id: shareId } });
     if (!share) throw new NotFoundException('Share not found');
-    await this.driveService.assertAccess(nik, share.itemId, share.itemType as any, true);
+    await this.assertOwner(nik, share.itemId, share.itemType as 'FILE' | 'FOLDER');
     await this.prisma.dT_SHARE.delete({ where: { id: shareId } });
     return { deleted: true };
   }
@@ -129,7 +136,7 @@ export class ShareService {
     itemType: 'FILE' | 'FOLDER',
     opts?: { permission?: 'VIEW' | 'EDIT'; password?: string; expiresAt?: string },
   ) {
-    await this.driveService.assertAccess(nik, itemId, itemType, true);
+    await this.assertOwner(nik, itemId, itemType);
 
     const token = randomBytes(24).toString('hex');
     const passwordHash = opts?.password ? encodePassword(opts.password) : null;
@@ -158,7 +165,7 @@ export class ShareService {
   }
 
   async listShareLinks(nik: string, itemId: string, itemType: 'FILE' | 'FOLDER') {
-    await this.driveService.assertAccess(nik, itemId, itemType, true);
+    await this.assertOwner(nik, itemId, itemType);
     const links = await this.prisma.dT_SHARE_LINK.findMany({
       where: { itemId, itemType, revokedAt: null },
       orderBy: { createdAt: 'desc' },
@@ -177,7 +184,7 @@ export class ShareService {
   async revokeShareLink(nik: string, linkId: string) {
     const link = await this.prisma.dT_SHARE_LINK.findUnique({ where: { id: linkId } });
     if (!link) throw new NotFoundException('Link not found');
-    await this.driveService.assertAccess(nik, link.itemId, link.itemType as any, true);
+    await this.assertOwner(nik, link.itemId, link.itemType as 'FILE' | 'FOLDER');
     await this.prisma.dT_SHARE_LINK.update({
       where: { id: linkId },
       data: { revokedAt: new Date() },
@@ -185,7 +192,7 @@ export class ShareService {
     return { revoked: true };
   }
 
-  async resolvePublicLink(token: string, password?: string) {
+  private async loadPublicLink(token: string, password?: string) {
     const link = await this.prisma.dT_SHARE_LINK.findUnique({ where: { token } });
     if (!link || link.revokedAt) throw new NotFoundException('Link not found');
     if (link.expiresAt && new Date() > link.expiresAt) {
@@ -196,6 +203,11 @@ export class ShareService {
       const ok = await comparePassword(password, link.passwordHash);
       if (!ok) throw new UnauthorizedException('Invalid password');
     }
+    return link;
+  }
+
+  async resolvePublicLink(token: string, password?: string) {
+    const link = await this.loadPublicLink(token, password);
 
     if (link.itemType === 'FOLDER') {
       const folder = await this.prisma.dT_FOLDER.findUnique({
@@ -222,7 +234,6 @@ export class ShareService {
       include: { owner: { select: { nik: true, nama: true } } },
     });
     if (!file || file.trashedAt) throw new NotFoundException('File not found');
-    const url = file.url || (await this.storage.getFileUrl(file.dropboxPath));
     return {
       itemType: 'FILE' as const,
       permission: link.permission,
@@ -231,12 +242,21 @@ export class ShareService {
         name: file.name,
         mimeType: file.mimeType,
         bytes: file.bytes.toString(),
-        url,
+        contentPath: `/api/cloud/share/public/${encodeURIComponent(token)}/content`,
         description: file.description,
         owner: file.owner,
         createdAt: file.createdAt,
         updatedAt: file.updatedAt,
       },
     };
+  }
+
+  async openPublicFile(token: string, password?: string) {
+    const link = await this.loadPublicLink(token, password);
+    if (link.itemType !== 'FILE') throw new BadRequestException('Bukan file');
+    const file = await this.prisma.dT_FILE.findUnique({ where: { id: link.itemId } });
+    if (!file || file.trashedAt) throw new NotFoundException('File not found');
+    const buffer = await this.storage.downloadFile(file.dropboxPath);
+    return { buffer, name: file.name, mimeType: file.mimeType };
   }
 }

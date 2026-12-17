@@ -23,6 +23,8 @@ interface SocketUser {
   nik: string;
   nama: string;
   roleId?: string;
+  exp: number;
+  checkedAt: number;
 }
 
 @Injectable()
@@ -77,26 +79,44 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   }
 
   private async authenticateClient(client: Socket): Promise<SocketUser | null> {
-    if (client.data?.user) return client.data.user;
+    const cached = client.data?.user as SocketUser | undefined;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (cached?.nik) {
+      if (!cached.exp || cached.exp <= nowSec) {
+        client.data.user = undefined;
+        return null;
+      }
+      if (Date.now() - cached.checkedAt < 60_000) return cached;
+    }
     const token = this.extractToken(client);
     if (!token) return null;
     try {
       const secret = this.configService.get<string>('SECRET_KEY');
       const issuer = this.configService.get<string>('ISSUER_STAMP');
-      const payload = await this.jwtService.verifyAsync<SocketUser>(token, {
+      const payload = await this.jwtService.verifyAsync<{
+        nik?: string;
+        nama?: string;
+        roleId?: string;
+        type?: string;
+        exp?: number;
+      }>(token, {
         secret,
         issuer: issuer || undefined,
       });
-      if (!payload?.nik) return null;
+      if (!payload?.nik || !payload.exp || payload.exp <= nowSec) return null;
+      if (payload.type !== 'access' && payload.type !== 'ws') return null;
       const userInDb = await this.prismaService.dT_USER.findUnique({
         where: { nik: payload.nik },
-        select: { statusActive: true, nama: true },
+        select: { statusActive: true, nama: true, email: true, mustChangePassword: true },
       });
       if (!userInDb?.statusActive) return null;
+      if (!userInDb.email?.trim() || userInDb.mustChangePassword) return null;
       const user: SocketUser = {
         nik: String(payload.nik).trim(),
-        nama: userInDb.nama || payload.nama,
+        nama: userInDb.nama || payload.nama || '',
         roleId: payload.roleId,
+        exp: payload.exp,
+        checkedAt: Date.now(),
       };
       client.data.user = user;
       return user;
@@ -160,7 +180,11 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
   @SubscribeMessage('chat:join')
   async handleJoin(@ConnectedSocket() client: Socket, @MessageBody() roomId: string) {
-    const user = (await this.authenticateClient(client)) || client.data?.user;
+    const user = await this.authenticateClient(client);
+    if (!user) {
+      client.disconnect(true);
+      return user;
+    }
     if (!user || !roomId) return { ok: false };
     const member = await this.prismaService.dT_CHAT_MEMBER.findUnique({
       where: { roomId_nik: { roomId, nik: user.nik } },
@@ -181,7 +205,11 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     @ConnectedSocket() client: Socket,
     @MessageBody() body: SendMessageDto & { roomId: string },
   ) {
-    const user = (await this.authenticateClient(client)) || client.data?.user;
+    const user = await this.authenticateClient(client);
+    if (!user) {
+      client.disconnect(true);
+      return user;
+    }
     if (!user || !body?.roomId) return { error: 'Unauthenticated' };
     try {
       const chatService = await this.getChatService();
@@ -196,7 +224,11 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     @ConnectedSocket() client: Socket,
     @MessageBody() body: { roomId: string; lastMessageId: string },
   ) {
-    const user = (await this.authenticateClient(client)) || client.data?.user;
+    const user = await this.authenticateClient(client);
+    if (!user) {
+      client.disconnect(true);
+      return user;
+    }
     if (!user || !body?.roomId || !body?.lastMessageId) return;
     try {
       const chatService = await this.getChatService();
@@ -213,7 +245,11 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     @ConnectedSocket() client: Socket,
     @MessageBody() body: { roomId: string },
   ) {
-    const user = (await this.authenticateClient(client)) || client.data?.user;
+    const user = await this.authenticateClient(client);
+    if (!user) {
+      client.disconnect(true);
+      return user;
+    }
     if (!user || !body?.roomId) return;
     await this.broadcastTyping(user.nik, body.roomId, true);
   }
@@ -223,7 +259,11 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     @ConnectedSocket() client: Socket,
     @MessageBody() body: { roomId: string },
   ) {
-    const user = (await this.authenticateClient(client)) || client.data?.user;
+    const user = await this.authenticateClient(client);
+    if (!user) {
+      client.disconnect(true);
+      return user;
+    }
     if (!user || !body?.roomId) return;
     await this.broadcastTyping(user.nik, body.roomId, false);
   }

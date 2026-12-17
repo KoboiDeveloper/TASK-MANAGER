@@ -197,6 +197,7 @@ export class CronjobService {
           },
         },
         assignees: {
+          where: { user: { statusActive: true } },
           include: {
             user: {
               select: {
@@ -224,7 +225,7 @@ export class CronjobService {
     const userDigestMap = new Map<
       string,
       {
-        user: { nik: string; nama: string; email: string };
+        user: { nik: string; nama: string; email: string; notificationPrefs?: string | null };
         overdue: Array<UserTaskItem & { daysOverdue: number }>;
         dueToday: Array<UserTaskItem>;
         dueTomorrow: Array<UserTaskItem>;
@@ -262,6 +263,7 @@ export class CronjobService {
               nik,
               nama: a.user.nama,
               email: a.user.email || '',
+              notificationPrefs: a.user.notificationPrefs,
             },
             overdue: [],
             dueToday: [],

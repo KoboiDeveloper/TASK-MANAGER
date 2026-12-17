@@ -91,56 +91,70 @@ export class ProjectMemberGuard implements CanActivate {
       return found?.id ?? null;
     };
 
-    // ✅ 3️⃣ Cari projectId dari berbagai sumber (GUID atau ShortId)
+    // Resource ids win. A body projectId must not override the task's real project.
     const candidateFromParams =
       (await resolveProjectGuid(params.projectId)) ??
       (await resolveProjectGuid(params.idProject)) ??
       (await resolveProjectGuid(params.id));
 
-    const candidateFromBody =
-      (await resolveProjectGuid(body.projectId)) ?? (await resolveProjectGuid(body.idProject));
-
     const candidateFromQuery =
       (await resolveProjectGuid(query.projectId)) ?? (await resolveProjectGuid(query.idProject));
 
-    let projectId: string | null =
-      candidateFromParams || candidateFromBody || candidateFromQuery || null;
-
-    // ✅ 4️⃣ Kalau belum ketemu, cari via taskId (GUID atau ShortId)
     const taskId = await resolveTaskGuid(params.taskId);
     if (taskId && params.taskId) {
       params.taskId = taskId;
     }
-    if (!projectId && taskId) {
+    let projectIdFromTask: string | null = null;
+    if (taskId) {
       const task = await this.prisma.dT_TASK.findUnique({
         where: { id: taskId },
         select: { id_dt_project: true },
       });
-      projectId = asGuidOrNull(task?.id_dt_project);
+      projectIdFromTask = asGuidOrNull(task?.id_dt_project);
     }
 
-    if (projectId) {
-      if (params.projectId) params.projectId = projectId;
-      if (params.idProject) params.idProject = projectId;
-      if (params.id && req.baseUrl.includes('projects')) params.id = projectId;
-    }
-
-    // ✅ 5️⃣ Kalau belum juga, cari via subtaskId (yang valid GUID saja)
     const subtaskId = asGuidOrNull(params.subtaskId);
-    if (!projectId && subtaskId) {
+    let projectIdFromSubtask: string | null = null;
+    if (subtaskId) {
       const sub = await this.prisma.dT_SUB_TASK.findUnique({
         where: { id: subtaskId },
         select: { id_dt_task: true },
       });
-
       const subTaskTaskId = asGuidOrNull(sub?.id_dt_task);
       if (subTaskTaskId) {
         const task = await this.prisma.dT_TASK.findUnique({
           where: { id: subTaskTaskId },
           select: { id_dt_project: true },
         });
-        projectId = asGuidOrNull(task?.id_dt_project);
+        projectIdFromSubtask = asGuidOrNull(task?.id_dt_project);
       }
+    }
+
+    const commentId = asGuidOrNull(params.commentId);
+    let projectIdFromComment: string | null = null;
+    if (commentId) {
+      const comment = await this.prisma.dT_TASK_COMMENT.findUnique({
+        where: { id: commentId },
+        select: { task: { select: { id_dt_project: true } } },
+      });
+      projectIdFromComment = asGuidOrNull(comment?.task?.id_dt_project);
+    }
+
+    const resourceProject = projectIdFromTask || projectIdFromSubtask || projectIdFromComment;
+    if (candidateFromParams && resourceProject && candidateFromParams !== resourceProject) {
+      throw new ForbiddenException('Project does not match the resource');
+    }
+
+    const candidateFromBody =
+      (await resolveProjectGuid(body.projectId)) ?? (await resolveProjectGuid(body.idProject));
+
+    const projectId: string | null =
+      candidateFromParams || resourceProject || candidateFromQuery || candidateFromBody || null;
+
+    if (projectId) {
+      if (params.projectId) params.projectId = projectId;
+      if (params.idProject) params.idProject = projectId;
+      if (params.id && req.baseUrl.includes('projects')) params.id = projectId;
     }
 
     // ✅ 6️⃣ Kalau tetap nggak ketemu / invalid → tolak sebelum kena Prisma

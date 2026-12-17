@@ -20,4 +20,10 @@ export class ChatEvents {
   emitToUser(nik: string, event: string, payload: unknown) {
     this.server?.to(`user:${nik}`).emit(event, payload);
   }
+
+  leaveUserFromRoom(nik: string, roomId: string) {
+    const id = nik.trim();
+    if (!id || !roomId) return;
+    this.server?.in(`user:${id}`).socketsLeave(`chat:${roomId}`);
+  }
 }

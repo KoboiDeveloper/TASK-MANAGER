@@ -134,24 +134,20 @@ export class TicketService {
 
     for (const file of files) {
       try {
-        assertImageFile(file);
-
-        const pathname = safePathname(getOriginalName(file) ?? 'upload.bin', ticketId);
-        const data = new Blob([new Uint8Array(file.buffer)], {
-          type: file.mimetype || 'application/octet-stream',
-        });
+        const image = assertImageFile(file);
+        const pathname = safePathname(`image.${image.ext}`, ticketId);
 
         const uploaded = await this.storageService.uploadFile(
           pathname,
           file.buffer,
-          file.mimetype || 'application/octet-stream',
+          image.mime,
         );
 
         await this.prismaService.dT_IMAGES.create({
           data: {
             url: uploaded.url,
-            filename: getOriginalName(file).slice(0, 200),
-            mimeType: (file.mimetype || 'application/octet-stream').slice(0, 100),
+            filename: `image.${image.ext}`,
+            mimeType: image.mime,
             bytes: file.size,
             ticketId,
           },
@@ -201,19 +197,19 @@ export class TicketService {
       // Upload semua images dulu
       for (const file of files) {
         try {
-          assertImageFile(file);
-          const pathname = safePathname(getOriginalName(file) ?? 'upload.bin', id);
+          const image = assertImageFile(file);
+          const pathname = safePathname(`image.${image.ext}`, id);
 
           const uploaded = await this.storageService.uploadFile(
             pathname,
             file.buffer,
-            file.mimetype || 'application/octet-stream',
+            image.mime,
           );
 
           uploadedImages.push({
             url: uploaded.url,
-            filename: getOriginalName(file).slice(0, 200),
-            mimeType: (file.mimetype || 'application/octet-stream').slice(0, 100),
+            filename: `image.${image.ext}`,
+            mimeType: image.mime,
             bytes: file.size,
             path: uploaded.path,
           });
@@ -293,7 +289,7 @@ export class TicketService {
 
     for (const img of images) {
       try {
-        await this.storageService.deleteFile(img.url);
+        await this.storageService.deleteFile(img.path);
         this.logger.debug(`Ticket ${ticketId}: Rolled back image ${img.path}`);
       } catch (err) {
         this.logger.error(
@@ -305,7 +301,8 @@ export class TicketService {
 
   async getTickets(): Promise<TicketListResponseDto[]> {
     return await this.prismaService.dT_TICKET.findMany({
-      orderBy: { createdAt: 'asc' },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
       select: {
         id: true,
         idStore: true,
@@ -386,12 +383,14 @@ export class TicketService {
       ];
     }
 
+    const take = Math.min(100, Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 50);
+    const skip = Math.max(0, Number.isFinite(offset) ? Math.floor(offset) : 0);
     const [total, tickets] = await Promise.all([
       this.prismaService.dT_TICKET.count({ where }),
       this.prismaService.dT_TICKET.findMany({
         where,
-        skip: offset,
-        take: limit,
+        skip,
+        take,
         orderBy: { createdAt: 'desc' },
         select: {
           id: true,
@@ -424,7 +423,7 @@ export class TicketService {
     return {
       data: tickets,
       total,
-      hasMore: offset + tickets.length < total,
+      hasMore: skip + tickets.length < total,
     };
   }
 
@@ -494,6 +493,8 @@ export class TicketService {
   async getTicketByStoreId(idStore: string): Promise<TicketListResponseDto[]> {
     return this.prismaService.dT_TICKET.findMany({
       where: { idStore },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
       select: {
         id: true,
         idStore: true,
@@ -525,7 +526,8 @@ export class TicketService {
   async getTicketByNik(handlerNik: string): Promise<TicketListResponseDto[]> {
     return this.prismaService.dT_TICKET.findMany({
       where: { handlerNik },
-      orderBy: { createdAt: 'asc' },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
       select: {
         id: true,
         idStore: true,

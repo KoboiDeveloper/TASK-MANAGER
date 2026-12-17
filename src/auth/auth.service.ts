@@ -1,13 +1,14 @@
 import {
   BadRequestException,
   HttpException,
+  HttpStatus,
   Injectable,
   InternalServerErrorException,
   Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { createHash, randomUUID } from 'crypto';
+import { createHash, randomInt, randomUUID } from 'crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { comparePassword, encodePassword } from '../utils/bcrypt';
 import { LoginRequest } from './dto/request/loginRequest';
@@ -58,6 +59,7 @@ export interface IAuthService {
 @Injectable()
 export class AuthService implements IAuthService {
   private readonly logger = new Logger(AuthService.name);
+  private readonly otpFailures = new Map<string, number>();
 
   constructor(
     private prismaService: PrismaService,
@@ -121,7 +123,6 @@ export class AuthService implements IAuthService {
 
   /**
    * Short-lived access JWT for cross-origin uploads (Vercel FE → Render BE).
-   * Same shape as access_token (no type) so AuthGuard Bearer works.
    * FE ambil via same-origin rewrite (cookie), lalu kirim Authorization ke BE langsung.
    */
   async issueUploadTicket(user: { nik: string; nama: string; roleId: string }): Promise<string> {
@@ -129,6 +130,7 @@ export class AuthService implements IAuthService {
       nik: user.nik,
       nama: user.nama,
       roleId: user.roleId,
+      type: 'access',
     };
     return this.jwtService.signAsync(payload, {
       secret: this.getAccessSecret(),
@@ -305,71 +307,7 @@ export class AuthService implements IAuthService {
 
     // 2. RTR Reuse Detection: check if this token was already rotated/revoked
     if (tokenRecord.isRevoked) {
-      // Grace period (10s) to absorb network concurrency / in-flight requests
-      const revokedAgo = Date.now() - new Date(tokenRecord.updatedAt).getTime();
-      if (revokedAgo < 10000) {
-        const latestToken = await this.prismaService.lOG_REFRESH_TOKEN.findFirst({
-          where: { family: tokenRecord.family, isRevoked: false },
-          orderBy: { createdAt: 'desc' },
-        });
-
-        if (latestToken && new Date() <= new Date(latestToken.expiresAt)) {
-          const user = await this.prismaService.dT_USER.findUnique({
-            where: { nik: tokenRecord.nik },
-          });
-
-          if (!user || !user.statusActive) {
-            throw new UnauthorizedException('User is inactive or not found');
-          }
-
-          const setup = accountSetup(user);
-          const accessPayload: JwtPayload = {
-            nik: user.nik,
-            nama: user.nama,
-            roleId: user.roleId,
-            type: 'access',
-            ...(setup ? { setup } : {}),
-          };
-
-          const refreshPayload: RefreshTokenPayload = {
-            nik: user.nik,
-            roleId: user.roleId,
-            jti: latestToken.id,
-            family: latestToken.family,
-            type: 'refresh',
-            ...(setup ? { setup } : {}),
-          };
-
-          const [token, activeRefreshToken] = await Promise.all([
-            this.jwtService.signAsync(accessPayload, {
-              secret: this.getAccessSecret(),
-              expiresIn: this.getAccessExpiresIn() as any,
-              issuer: this.getIssuer(),
-            }),
-            this.jwtService.signAsync(refreshPayload, {
-              secret: this.getRefreshSecret(),
-              expiresIn: this.getRefreshExpiresIn() as any,
-              issuer: this.getIssuer(),
-            }),
-          ]);
-
-          return { token, refreshToken: activeRefreshToken, setupStep: setup };
-        }
-      }
-
-      // Beyond grace period -> Threat detected! Invalidate entire family immediately
-      this.logger.warn(
-        `[RTR Security Alert] Refresh token reuse detected! NIK: ${tokenRecord.nik}, Family: ${tokenRecord.family}, JTI: ${tokenRecord.id}`,
-      );
-
-      await this.prismaService.lOG_REFRESH_TOKEN.updateMany({
-        where: { family: tokenRecord.family },
-        data: { isRevoked: true },
-      });
-
-      throw new UnauthorizedException(
-        'Refresh token reuse detected. Access revoked for this session.',
-      );
+      return this.handleRevokedRefresh(tokenRecord);
     }
 
     // 3. Expiration Check
@@ -398,14 +336,13 @@ export class AuthService implements IAuthService {
     const newJti = randomUUID();
     const newExpiresAt = new Date(Date.now() + this.getRefreshExpiresInMs());
 
-    await this.prismaService.$transaction([
-      // Revoke current token
-      this.prismaService.lOG_REFRESH_TOKEN.update({
-        where: { id: tokenRecord.id },
+    const claimed = await this.prismaService.$transaction(async (tx) => {
+      const updated = await tx.lOG_REFRESH_TOKEN.updateMany({
+        where: { id: tokenRecord.id, isRevoked: false },
         data: { isRevoked: true },
-      }),
-      // Create new token in the same family with sliding expiration
-      this.prismaService.lOG_REFRESH_TOKEN.create({
+      });
+      if (updated.count !== 1) return false;
+      await tx.lOG_REFRESH_TOKEN.create({
         data: {
           id: newJti,
           nik: user.nik,
@@ -413,8 +350,16 @@ export class AuthService implements IAuthService {
           isRevoked: false,
           expiresAt: newExpiresAt,
         },
-      }),
-    ]);
+      });
+      return true;
+    });
+    if (!claimed) {
+      const current = await this.prismaService.lOG_REFRESH_TOKEN.findUnique({
+        where: { id: tokenRecord.id },
+      });
+      if (!current) throw new UnauthorizedException('Invalid refresh token');
+      return this.handleRevokedRefresh(current);
+    }
 
     const setup = accountSetup(user);
     const accessPayload: JwtPayload = {
@@ -450,38 +395,108 @@ export class AuthService implements IAuthService {
     return { token, refreshToken: newRefreshToken, setupStep: setup };
   }
 
-  async revokeToken(refreshToken: string): Promise<void> {
-    try {
-      const payload = await this.jwtService.verifyAsync<RefreshTokenPayload>(refreshToken, {
-        secret: this.getRefreshSecret(),
-        issuer: this.getIssuer(),
+  private async handleRevokedRefresh(tokenRecord: {
+    id: string;
+    nik: string;
+    family: string;
+    updatedAt: Date;
+  }): Promise<LoginResponse> {
+    const revokedAgo = Date.now() - new Date(tokenRecord.updatedAt).getTime();
+    if (revokedAgo < 10000) {
+      const latestToken = await this.prismaService.lOG_REFRESH_TOKEN.findFirst({
+        where: { family: tokenRecord.family, isRevoked: false },
+        orderBy: { createdAt: 'desc' },
       });
-      if (payload?.family) {
-        await this.prismaService.lOG_REFRESH_TOKEN.updateMany({
-          where: { family: payload.family },
-          data: { isRevoked: true },
+
+      if (latestToken && new Date() <= new Date(latestToken.expiresAt)) {
+        const user = await this.prismaService.dT_USER.findUnique({
+          where: { nik: tokenRecord.nik },
         });
-      }
-    } catch {
-      try {
-        const decoded = this.jwtService.decode(refreshToken);
-        if (decoded?.family) {
-          await this.prismaService.lOG_REFRESH_TOKEN.updateMany({
-            where: { family: decoded.family },
-            data: { isRevoked: true },
-          });
+
+        if (!user || !user.statusActive) {
+          throw new UnauthorizedException('User is inactive or not found');
         }
-      } catch {
-        // Ignore decode failures
+
+        const setup = accountSetup(user);
+        const accessPayload: JwtPayload = {
+          nik: user.nik,
+          nama: user.nama,
+          roleId: user.roleId,
+          type: 'access',
+          ...(setup ? { setup } : {}),
+        };
+
+        const refreshPayload: RefreshTokenPayload = {
+          nik: user.nik,
+          roleId: user.roleId,
+          jti: latestToken.id,
+          family: latestToken.family,
+          type: 'refresh',
+          ...(setup ? { setup } : {}),
+        };
+
+        const [token, activeRefreshToken] = await Promise.all([
+          this.jwtService.signAsync(accessPayload, {
+            secret: this.getAccessSecret(),
+            expiresIn: this.getAccessExpiresIn() as any,
+            issuer: this.getIssuer(),
+          }),
+          this.jwtService.signAsync(refreshPayload, {
+            secret: this.getRefreshSecret(),
+            expiresIn: this.getRefreshExpiresIn() as any,
+            issuer: this.getIssuer(),
+          }),
+        ]);
+
+        return { token, refreshToken: activeRefreshToken, setupStep: setup };
       }
     }
+
+    this.logger.warn(
+      `[RTR Security Alert] Refresh token reuse detected! NIK: ${tokenRecord.nik}, Family: ${tokenRecord.family}, JTI: ${tokenRecord.id}`,
+    );
+
+    await this.prismaService.lOG_REFRESH_TOKEN.updateMany({
+      where: { family: tokenRecord.family },
+      data: { isRevoked: true },
+    });
+
+    throw new UnauthorizedException('Refresh token reuse detected. Access revoked for this session.');
+  }
+
+  async revokeToken(refreshToken: string): Promise<void> {
+    let payload: RefreshTokenPayload;
+    try {
+      payload = await this.jwtService.verifyAsync<RefreshTokenPayload>(refreshToken, {
+        secret: this.getRefreshSecret(),
+        issuer: this.getIssuer(),
+        ignoreExpiration: true,
+      });
+    } catch {
+      return;
+    }
+    const family = payload?.family;
+    if (payload?.type !== 'refresh' || typeof family !== 'string' || !family || family.length > 64) {
+      return;
+    }
+    await this.prismaService.lOG_REFRESH_TOKEN.updateMany({
+      where: { family },
+      data: { isRevoked: true },
+    });
   }
 
   async sendForgotPw({ email }: ForgotPwRequest): Promise<string> {
-    const user = await this.prismaService.dT_USER.findFirstOrThrow({ where: { email } });
-    if (!user.email) throw new BadRequestException('Email tidak tersedia');
+    const generic = 'Reset code sent via email';
+    const user = await this.prismaService.dT_USER.findFirst({
+      where: { email, statusActive: true },
+    });
+    if (!user?.email) return generic;
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    await this.prismaService.lOG_FORGOT_PASSWORD.updateMany({
+      where: { nik: user.nik, purpose: 'reset', used: false },
+      data: { used: true },
+    });
+    const otp = await this.createUniqueOtp();
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
 
     const token = this.jwtService.sign(
@@ -503,21 +518,29 @@ export class AuthService implements IAuthService {
 
   async resetPw({ otp, newPassword }: ResetPwRequest): Promise<string> {
     const whorequest = await this.prismaService.lOG_FORGOT_PASSWORD.findUnique({ where: { otp } });
+    const live =
+      !!whorequest &&
+      !whorequest.used &&
+      whorequest.purpose !== 'setup' &&
+      new Date() <= new Date(whorequest.expiresAt);
 
-    if (
-      !whorequest ||
-      whorequest.used ||
-      whorequest.purpose === 'setup' ||
-      new Date() > new Date(whorequest.expiresAt)
-    ) {
+    if (!live || !whorequest) {
+      if (whorequest && !whorequest.used && whorequest.purpose !== 'setup') {
+        await this.noteOtpFailure(otp);
+      }
       throw new BadRequestException('OTP is invalid or expired');
     }
+    this.otpFailures.delete(otp);
 
     const password = encodePassword(newPassword);
 
     await this.prismaService.$transaction([
       this.prismaService.dT_USER.update({ where: { nik: whorequest.nik }, data: { password } }),
       this.prismaService.lOG_FORGOT_PASSWORD.update({ where: { otp }, data: { used: true } }),
+      this.prismaService.lOG_REFRESH_TOKEN.updateMany({
+        where: { nik: whorequest.nik },
+        data: { isRevoked: true },
+      }),
     ]);
 
     const updatedUser = await this.prismaService.dT_USER.findUnique({ where: { nik: whorequest.nik } });
@@ -599,6 +622,18 @@ export class AuthService implements IAuthService {
     });
     if (taken) throw new BadRequestException('Email sudah dipakai');
 
+    const latest = await this.prismaService.lOG_FORGOT_PASSWORD.findFirst({
+      where: { nik, purpose: 'setup' },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+    if (latest && Date.now() - latest.createdAt.getTime() < 60_000) {
+      throw new HttpException(
+        'Tunggu sebentar sebelum mengirim ulang kode.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
     await this.prismaService.lOG_FORGOT_PASSWORD.updateMany({
       where: { nik, purpose: 'setup', used: false },
       data: { used: true },
@@ -668,9 +703,16 @@ export class AuthService implements IAuthService {
     }
 
     const password = encodePassword(newPassword);
-    const updated = await this.prismaService.dT_USER.update({
-      where: { nik },
-      data: { password, mustChangePassword: false },
+    const updated = await this.prismaService.$transaction(async (tx) => {
+      const user = await tx.dT_USER.update({
+        where: { nik },
+        data: { password, mustChangePassword: false },
+      });
+      await tx.lOG_REFRESH_TOKEN.updateMany({
+        where: { nik },
+        data: { isRevoked: true },
+      });
+      return user;
     });
     if (updated.email) {
       this.mailService.sendPasswordChangedEmail(updated.email, updated.nama);
@@ -678,9 +720,21 @@ export class AuthService implements IAuthService {
     return this.generateTokens(updated);
   }
 
+  private async noteOtpFailure(otp: string): Promise<void> {
+    const n = (this.otpFailures.get(otp) ?? 0) + 1;
+    if (n < 5) {
+      this.otpFailures.set(otp, n);
+      return;
+    }
+    this.otpFailures.delete(otp);
+    await this.prismaService.lOG_FORGOT_PASSWORD
+      .update({ where: { otp }, data: { used: true } })
+      .catch(() => undefined);
+  }
+
   private async createUniqueOtp(): Promise<string> {
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const otp = Math.floor(100000 + Math.random() * 900000).toString();
+      const otp = randomInt(100000, 1000000).toString();
       const existing = await this.prismaService.lOG_FORGOT_PASSWORD.findUnique({ where: { otp } });
       if (!existing) return otp;
     }

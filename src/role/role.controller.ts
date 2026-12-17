@@ -16,8 +16,8 @@ export class RoleController {
     try {
       const roles = await this.roleService.findAll();
       return new CommonResponse('List of roles', HttpStatus.OK, roles);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 }

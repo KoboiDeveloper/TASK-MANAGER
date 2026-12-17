@@ -214,10 +214,22 @@ export class DriveService {
     if (!folderId) return [{ id: null, name: 'My Drive' }];
     await this.assertAccess(nik, folderId, 'FOLDER', false);
     const crumbs: { id: string | null; name: string }[] = [];
+    const seen = new Set<string>();
     let currentId: string | null = folderId;
-    while (currentId) {
+    let requested = true;
+    while (currentId && seen.size < 64) {
+      if (seen.has(currentId)) break;
+      seen.add(currentId);
       const folder = await this.prisma.dT_FOLDER.findUnique({ where: { id: currentId } });
       if (!folder) break;
+      if (!requested && folder.ownerNik !== nik) {
+        const share = await this.prisma.dT_SHARE.findFirst({
+          where: { itemId: folder.id, itemType: 'FOLDER', targetNik: nik },
+          select: { id: true },
+        });
+        if (!share) break;
+      }
+      requested = false;
       crumbs.unshift({ id: folder.id, name: folder.name });
       currentId = folder.parentId;
     }
@@ -260,9 +272,9 @@ export class DriveService {
   async move(nik: string, itemId: string, itemType: ItemType, folderId?: string | null) {
     await this.assertAccess(nik, itemId, itemType, true);
     if (folderId) await this.assertAccess(nik, folderId, 'FOLDER', true);
+    await this.assertMoveTarget(itemId, itemType, folderId);
 
     if (itemType === 'FOLDER') {
-      if (folderId === itemId) throw new BadRequestException('Cannot move folder into itself');
       const f = await this.prisma.dT_FOLDER.update({
         where: { id: itemId },
         data: { parentId: folderId || null },
@@ -358,7 +370,7 @@ export class DriveService {
     if (itemType === 'FOLDER') {
       const folder = await this.prisma.dT_FOLDER.findUnique({ where: { id: itemId } });
       if (!folder || folder.ownerNik !== nik) throw new ForbiddenException('No access');
-      await this.deleteFolderRecursive(folder.id, nik);
+      await this.deleteFolderRecursive(folder.id, folder.ownerNik);
       return { deleted: true };
     }
 
@@ -376,7 +388,7 @@ export class DriveService {
       this.prisma.dT_SHARE_LINK.deleteMany({ where: { itemId, itemType: 'FILE' } }),
       this.prisma.dT_FILE.delete({ where: { id: itemId } }),
       this.prisma.dT_USER_QUOTA.update({
-        where: { nik },
+        where: { nik: file.ownerNik },
         data: { usedBytes: { decrement: file.bytes } },
       }),
     ]);
@@ -384,13 +396,73 @@ export class DriveService {
     return { deleted: true };
   }
 
-  private async deleteFolderRecursive(folderId: string, nik: string) {
-    const children = await this.prisma.dT_FOLDER.findMany({ where: { parentId: folderId } });
-    for (const child of children) {
-      await this.deleteFolderRecursive(child.id, nik);
+  private async assertMoveTarget(itemId: string, itemType: ItemType, folderId?: string | null) {
+    const item =
+      itemType === 'FOLDER'
+        ? await this.prisma.dT_FOLDER.findUnique({
+            where: { id: itemId },
+            select: { ownerNik: true },
+          })
+        : await this.prisma.dT_FILE.findUnique({
+            where: { id: itemId },
+            select: { ownerNik: true },
+          });
+    if (!item) throw new NotFoundException('Item not found');
+    if (!folderId) return;
+    if (itemType === 'FOLDER' && folderId === itemId) {
+      throw new BadRequestException('Cannot move folder into itself');
     }
 
-    const files = await this.prisma.dT_FILE.findMany({ where: { folderId } });
+    const seen = new Set<string>();
+    let cursor: string | null = folderId;
+    while (cursor) {
+      if (seen.has(cursor) || seen.size > 64) {
+        throw new BadRequestException('Folder tujuan membentuk siklus');
+      }
+      seen.add(cursor);
+      if (itemType === 'FOLDER' && cursor === itemId) {
+        throw new BadRequestException('Folder tujuan berada di dalam item yang dipindah');
+      }
+      const row = await this.prisma.dT_FOLDER.findUnique({
+        where: { id: cursor },
+        select: { parentId: true, ownerNik: true },
+      });
+      if (!row) throw new NotFoundException('Folder tujuan tidak ditemukan');
+      if (row.ownerNik !== item.ownerNik) {
+        throw new ForbiddenException('Folder tujuan bukan milik pemilik item');
+      }
+      cursor = row.parentId;
+    }
+  }
+
+  private async deleteFolderRecursive(
+    folderId: string,
+    ownerNik: string,
+    seen = new Set<string>(),
+  ) {
+    if (seen.has(folderId)) return;
+    seen.add(folderId);
+    const [strayFile, strayFolder] = await Promise.all([
+      this.prisma.dT_FILE.findFirst({
+        where: { folderId, ownerNik: { not: ownerNik } },
+        select: { id: true },
+      }),
+      this.prisma.dT_FOLDER.findFirst({
+        where: { parentId: folderId, ownerNik: { not: ownerNik } },
+        select: { id: true },
+      }),
+    ]);
+    if (strayFile || strayFolder) {
+      throw new ForbiddenException('Folder berisi item milik pengguna lain');
+    }
+    const children = await this.prisma.dT_FOLDER.findMany({
+      where: { parentId: folderId, ownerNik },
+    });
+    for (const child of children) {
+      await this.deleteFolderRecursive(child.id, ownerNik, seen);
+    }
+
+    const files = await this.prisma.dT_FILE.findMany({ where: { folderId, ownerNik } });
     for (const file of files) {
       try {
         await this.storage.deleteFile(file.dropboxPath);
@@ -402,7 +474,7 @@ export class DriveService {
         this.prisma.dT_SHARE_LINK.deleteMany({ where: { itemId: file.id, itemType: 'FILE' } }),
         this.prisma.dT_FILE.delete({ where: { id: file.id } }),
         this.prisma.dT_USER_QUOTA.update({
-          where: { nik },
+          where: { nik: file.ownerNik },
           data: { usedBytes: { decrement: file.bytes } },
         }),
       ]);
@@ -421,33 +493,8 @@ export class DriveService {
     folderId?: string,
     localPath?: string,
   ) {
-    if (folderId) await this.assertAccess(nik, folderId, 'FOLDER', true);
-
-    const size = BigInt(file.size);
-    const quota = await this.userService.ensureQuota(nik);
-    if (quota.usedBytes + size > quota.limitBytes) {
-      throw new BadRequestException('Storage quota exceeded');
-    }
-
-    const safeName = file.originalname.replace(/[^\w.\- ()]/g, '_');
-    const dropboxRel = `${nik}/${folderId || 'root'}/${Date.now()}_${safeName}`;
-
-    let uploaded: { url: string; path: string };
     try {
-      if (localPath) {
-        uploaded = await this.storage.uploadLocalFileWithShareOptions(
-          dropboxRel,
-          localPath,
-          file.size,
-          file.mimetype || 'application/octet-stream',
-        );
-      } else {
-        uploaded = await this.storage.uploadFile(
-          dropboxRel,
-          file.buffer,
-          file.mimetype || 'application/octet-stream',
-        );
-      }
+      return await this.uploadFileBody(nik, file, folderId, localPath);
     } finally {
       if (localPath) {
         try {
@@ -457,9 +504,69 @@ export class DriveService {
         }
       }
     }
+  }
 
-    const created = await this.prisma.$transaction(async (tx) => {
-      const row = await tx.dT_FILE.create({
+  private async reserveQuota(nik: string, size: bigint) {
+    const quota = await this.userService.ensureQuota(nik);
+    const claimed = await this.prisma.dT_USER_QUOTA.updateMany({
+      where: {
+        nik,
+        limitBytes: quota.limitBytes,
+        usedBytes: { lte: quota.limitBytes - size },
+      },
+      data: { usedBytes: { increment: size } },
+    });
+    if (claimed.count !== 1) {
+      throw new BadRequestException('Storage quota exceeded');
+    }
+  }
+
+  private async releaseQuota(nik: string, size: bigint) {
+    if (size <= 0n) return;
+    await this.prisma.dT_USER_QUOTA.updateMany({
+      where: { nik, usedBytes: { gte: size } },
+      data: { usedBytes: { decrement: size } },
+    });
+  }
+
+  private async discardStoredFile(path?: string) {
+    if (!path) return;
+    try {
+      await this.storage.deleteFile(path);
+    } catch {
+      // ignore
+    }
+  }
+
+  private async uploadFileBody(
+    nik: string,
+    file: Express.Multer.File,
+    folderId?: string,
+    localPath?: string,
+  ) {
+    if (folderId) await this.assertAccess(nik, folderId, 'FOLDER', true);
+
+    const size = BigInt(file.size);
+    await this.reserveQuota(nik, size);
+
+    const safeName = file.originalname.replace(/[^\w.\- ()]/g, '_');
+    const dropboxRel = `${nik}/${folderId || 'root'}/${Date.now()}_${safeName}`;
+    let storedPath: string | undefined;
+    try {
+      const uploaded = localPath
+        ? await this.storage.uploadLocalFileWithShareOptions(
+            dropboxRel,
+            localPath,
+            file.size,
+            file.mimetype || 'application/octet-stream',
+          )
+        : await this.storage.uploadFile(
+            dropboxRel,
+            file.buffer,
+            file.mimetype || 'application/octet-stream',
+          );
+      storedPath = uploaded.path;
+      const created = await this.prisma.dT_FILE.create({
         data: {
           name: file.originalname,
           mimeType: file.mimetype || 'application/octet-stream',
@@ -471,14 +578,12 @@ export class DriveService {
         },
         include: { owner: { select: { nik: true, nama: true } } },
       });
-      await tx.dT_USER_QUOTA.update({
-        where: { nik },
-        data: { usedBytes: { increment: size } },
-      });
-      return row;
-    });
-
-    return this.serializeFile(created);
+      return this.serializeFile(created);
+    } catch (err) {
+      await this.discardStoredFile(storedPath);
+      await this.releaseQuota(nik, size);
+      throw err;
+    }
   }
 
   async getDownloadUrl(nik: string, fileId: string) {
@@ -540,10 +645,7 @@ export class DriveService {
     const source = await this.prisma.dT_FILE.findUnique({ where: { id: fileId } });
     if (!source) throw new NotFoundException('File not found');
 
-    const quota = await this.userService.ensureQuota(nik);
-    if (quota.usedBytes + source.bytes > quota.limitBytes) {
-      throw new BadRequestException('Storage quota exceeded');
-    }
+    await this.reserveQuota(nik, source.bytes);
 
     // Fetch file content via temporary shared URL is unreliable for binary.
     // Create a logical copy sharing Dropbox path but new DB row — NOT ideal for delete.
@@ -555,18 +657,19 @@ export class DriveService {
     // and still increment quota (simple). Permanent delete of one should not delete Dropbox if shared.
     // Better MVP: re-upload empty thin link. Let's re-upload by downloading from Dropbox shared URL.
 
-    const url = source.url || (await this.storage.getFileUrl(source.dropboxPath));
-    const res = await fetch(url);
-    if (!res.ok) throw new BadRequestException('Failed to read source file for copy');
-    const buf = Buffer.from(await res.arrayBuffer());
-    const uploaded = await this.storage.uploadFile(
-      dropboxRel,
-      buf,
-      source.mimeType || 'application/octet-stream',
-    );
-
-    const created = await this.prisma.$transaction(async (tx) => {
-      const row = await tx.dT_FILE.create({
+    let storedPath: string | undefined;
+    try {
+      const url = source.url || (await this.storage.getFileUrl(source.dropboxPath));
+      const res = await fetch(url);
+      if (!res.ok) throw new BadRequestException('Failed to read source file for copy');
+      const buf = Buffer.from(await res.arrayBuffer());
+      const uploaded = await this.storage.uploadFile(
+        dropboxRel,
+        buf,
+        source.mimeType || 'application/octet-stream',
+      );
+      storedPath = uploaded.path;
+      const created = await this.prisma.dT_FILE.create({
         data: {
           name: newName,
           mimeType: source.mimeType,
@@ -578,13 +681,11 @@ export class DriveService {
         },
         include: { owner: { select: { nik: true, nama: true } } },
       });
-      await tx.dT_USER_QUOTA.update({
-        where: { nik },
-        data: { usedBytes: { increment: source.bytes } },
-      });
-      return row;
-    });
-
-    return this.serializeFile(created);
+      return this.serializeFile(created);
+    } catch (err) {
+      await this.discardStoredFile(storedPath);
+      await this.releaseQuota(nik, source.bytes);
+      throw err;
+    }
   }
 }

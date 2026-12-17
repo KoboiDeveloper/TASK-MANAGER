@@ -13,25 +13,20 @@ function extractMessage(error: unknown): string {
     return error.message || 'Request failed';
   }
   if (error && typeof error === 'object') {
-    const anyErr = error as { code?: string; message?: string; name?: string };
+    const anyErr = error as { code?: string };
     if (anyErr.code === 'LIMIT_FILE_SIZE') {
       return 'File terlalu besar untuk diunggah';
     }
-    if (typeof anyErr.message === 'string' && anyErr.message.trim()) {
-      return anyErr.message;
-    }
   }
-  if (typeof error === 'string') return error;
+  console.error('Unhandled request error', error);
   return 'Internal server error';
 }
 
 function extractStatus(error: unknown): number {
   if (error instanceof HttpException) return error.getStatus();
   if (error && typeof error === 'object') {
-    const anyErr = error as { code?: string; status?: number; statusCode?: number };
+    const anyErr = error as { code?: string };
     if (anyErr.code === 'LIMIT_FILE_SIZE') return HttpStatus.PAYLOAD_TOO_LARGE;
-    if (typeof anyErr.statusCode === 'number') return anyErr.statusCode;
-    if (typeof anyErr.status === 'number') return anyErr.status;
   }
   return HttpStatus.INTERNAL_SERVER_ERROR;
 }

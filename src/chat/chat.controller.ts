@@ -47,7 +47,7 @@ export class ChatController {
       const data = await this.chatService.getRooms(this.nik(req));
       return new CommonResponse('Chat rooms', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -57,7 +57,7 @@ export class ChatController {
       const data = await this.chatService.createRoom(this.nik(req), dto);
       return new CommonResponse('Room created', HttpStatus.CREATED, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -71,7 +71,7 @@ export class ChatController {
       const data = await this.chatService.updateRoom(this.nik(req), id, dto);
       return new CommonResponse('Room updated', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -85,7 +85,7 @@ export class ChatController {
       const data = await this.chatService.addMembers(this.nik(req), id, dto);
       return new CommonResponse('Members added', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -95,7 +95,7 @@ export class ChatController {
       await this.chatService.leaveRoom(this.nik(req), id);
       return new CommonResponse('Left room', HttpStatus.OK, null);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -115,7 +115,7 @@ export class ChatController {
       );
       return new CommonResponse('Messages', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -129,7 +129,7 @@ export class ChatController {
       const data = await this.chatService.sendMessage(this.nik(req), id, dto);
       return new CommonResponse('Message sent', HttpStatus.CREATED, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -144,7 +144,7 @@ export class ChatController {
       const data = await this.chatService.uploadAttachment(this.nik(req), id, file);
       return new CommonResponse('Attachment uploaded', HttpStatus.CREATED, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -154,7 +154,7 @@ export class ChatController {
       await this.chatService.deleteMessage(this.nik(req), id);
       return new CommonResponse('Message deleted', HttpStatus.OK, null);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -168,7 +168,7 @@ export class ChatController {
       await this.chatService.markRead(this.nik(req), id, dto);
       return new CommonResponse('Marked read', HttpStatus.OK, null);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -182,7 +182,7 @@ export class ChatController {
       const data = await this.chatService.toggleReaction(this.nik(req), id, dto);
       return new CommonResponse('Reaction updated', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -196,7 +196,7 @@ export class ChatController {
       const data = await this.chatService.votePoll(this.nik(req), id, dto);
       return new CommonResponse('Poll vote updated', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -210,7 +210,7 @@ export class ChatController {
       const data = await this.chatService.updatePollOrEvent(this.nik(req), id, dto);
       return new CommonResponse('Message updated', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -224,7 +224,7 @@ export class ChatController {
       const data = await this.chatService.pinTask(this.nik(req), id, taskId);
       return new CommonResponse('Task pinned', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -238,7 +238,7 @@ export class ChatController {
       const data = await this.chatService.unpinTask(this.nik(req), id, taskId);
       return new CommonResponse('Task unpinned', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 }

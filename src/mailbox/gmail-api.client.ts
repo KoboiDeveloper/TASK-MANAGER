@@ -721,15 +721,15 @@ export class GmailApiClient {
     dto: SendMessageDto,
     attachments?: GmailAttachmentInput[],
   ): string {
-    const to = (dto.to || '').trim();
-    const cc = (dto.cc || '').trim();
-    const bcc = (dto.bcc || '').trim();
+    const to = this.singleLineHeader(dto.to || '');
+    const cc = this.singleLineHeader(dto.cc || '');
+    const bcc = this.singleLineHeader(dto.bcc || '');
     const subject = dto.subject || '';
     const html = dto.bodyHtml || '';
     const text =
       (dto.bodyText || '').trim() ||
       html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    const inReplyTo = (dto.inReplyTo || '').trim();
+    const inReplyTo = this.singleLineHeader(dto.inReplyTo || '');
     const atts = attachments || [];
 
     const headers: string[] = [];
@@ -777,14 +777,14 @@ export class GmailApiClient {
       altBody,
     ];
     for (const att of atts) {
-      const filename = att.filename || 'attachment';
-      const ct = att.contentType || 'application/octet-stream';
+      const filename = this.singleLineHeader(att.filename || 'attachment').replace(/"/g, '') || 'attachment';
+      const ct = this.singleLineHeader(att.contentType || 'application/octet-stream') || 'application/octet-stream';
       const b64 = (att.contentBase64 || '').replace(/\s+/g, '');
       parts.push(
         `--${mixedBoundary}`,
-        `Content-Type: ${ct}; name="${filename.replace(/"/g, '')}"`,
+        `Content-Type: ${ct}; name="${filename}"`,
         'Content-Transfer-Encoding: base64',
-        `Content-Disposition: attachment; filename="${filename.replace(/"/g, '')}"`,
+        `Content-Disposition: attachment; filename="${filename}"`,
         '',
         this.wrapBase64(b64),
       );
@@ -797,6 +797,11 @@ export class GmailApiClient {
     const lines: string[] = [];
     for (let i = 0; i < b64.length; i += 76) lines.push(b64.slice(i, i + 76));
     return lines.join('\r\n');
+  }
+
+  /** Drop CR/LF so a field cannot start a new RFC 822 or MIME header. */
+  private singleLineHeader(value: string): string {
+    return value.replace(/[\r\n]+/g, '').trim();
   }
 
   private encodeHeaderValue(value: string): string {

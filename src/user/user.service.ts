@@ -4,6 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { randomBytes } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { DT_USER } from '@prisma/client';
 import { ERole } from '../constant/ERole';
@@ -15,7 +16,7 @@ import { RequestUpdateUser } from './dto/request/requestUpdateUser';
 import { ConfigService } from '@nestjs/config';
 import { EmpHRIS, ResponseListUsersDto, ResponseUserContains } from './dto/response-users.dto';
 import { DropboxStorageService } from '../storage/dropbox.storage.service';
-import { assertImageFile, getOriginalName, safeUserPhotoPath } from '../utils/file';
+import { assertImageFile, safeUserPhotoPath, sniffImage } from '../utils/file';
 import { generateColorFromString } from '../utils/color';
 import { profileImageUrl } from '../utils/profile-image';
 import { MailService } from '../utils/mail/mail.service';
@@ -48,6 +49,17 @@ interface IuserService {
     limit?: number,
     offset?: number,
   ): Promise<{ data: EmpHRIS[]; hasMore: boolean }>;
+}
+
+function isAllowedPhotoValue(value: string): boolean {
+  if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value)) return true;
+  if (value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password;
+  } catch {
+    return false;
+  }
 }
 
 @Injectable()
@@ -346,35 +358,40 @@ export class UserService implements IuserService {
     color?: string,
   ): Promise<string | undefined> {
     if (file) {
-      assertImageFile(file);
-      const pathname = safeUserPhotoPath(getOriginalName(file), nik);
-      const uploaded = await this.storageService.uploadFile(
-        pathname,
-        file.buffer,
-        file.mimetype || 'application/octet-stream',
-      );
+      const image = assertImageFile(file);
+      const pathname = safeUserPhotoPath(`avatar.${image.ext}`, nik);
+      const uploaded = await this.storageService.uploadFile(pathname, file.buffer, image.mime);
       return uploaded.url;
     }
 
     if (photo && photo.trim()) {
       const trimmedPhoto = photo.trim();
-      // Check if photo is base64 DataURL (e.g. data:image/png;base64,...)
       if (trimmedPhoto.startsWith('data:image/')) {
         const matches = trimmedPhoto.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-        if (matches && matches.length === 3) {
-          const mimetype = matches[1];
-          const buffer = Buffer.from(matches[2], 'base64');
-          const ext = mimetype.split('/')[1]?.split('+')[0] || 'png';
-          const pathname = safeUserPhotoPath(`avatar.${ext}`, nik);
-          const uploaded = await this.storageService.uploadFile(pathname, buffer, mimetype);
-          return uploaded.url;
+        if (!matches || matches.length !== 3) {
+          throw new BadRequestException('Tipe file tidak diizinkan');
         }
+        const buffer = Buffer.from(matches[2], 'base64');
+        const image = sniffImage(buffer);
+        if (!image || buffer.length > 2 * 1024 * 1024) {
+          throw new BadRequestException('Tipe file tidak diizinkan');
+        }
+        const pathname = safeUserPhotoPath(`avatar.${image.ext}`, nik);
+        const uploaded = await this.storageService.uploadFile(pathname, buffer, image.mime);
+        return uploaded.url;
+      }
+      if (!isAllowedPhotoValue(trimmedPhoto)) {
+        throw new BadRequestException('Foto harus gambar, URL https, atau warna hex');
       }
       return trimmedPhoto;
     }
 
     if (color && color.trim()) {
-      return color.trim();
+      const trimmedColor = color.trim();
+      if (!isAllowedPhotoValue(trimmedColor)) {
+        throw new BadRequestException('Warna harus hex atau URL https');
+      }
+      return trimmedColor;
     }
 
     return undefined;
@@ -418,7 +435,16 @@ export class UserService implements IuserService {
     }
     const password = encodePassword(defaultPassword);
 
-    await this.prismaService.dT_USER.update({ where: { nik }, data: { password } });
+    await this.prismaService.$transaction([
+      this.prismaService.dT_USER.update({
+        where: { nik },
+        data: { password, mustChangePassword: true },
+      }),
+      this.prismaService.lOG_REFRESH_TOKEN.updateMany({
+        where: { nik },
+        data: { isRevoked: true },
+      }),
+    ]);
     this.pushService.notifyUser(nik, {
       type: 'account.password_changed',
       title: 'Password diubah',
@@ -589,6 +615,7 @@ export class UserService implements IuserService {
       photoSaved: 0,
       photoMissing: 0,
       failed: 0,
+      initialPasswords: [],
     };
 
     for (const row of rows) {
@@ -622,12 +649,13 @@ export class UserService implements IuserService {
         savedPhoto = false;
       }
 
+      const initialPassword = randomBytes(18).toString('base64url');
       try {
         await this.prismaService.dT_USER.create({
           data: {
             nik,
             nama,
-            password: encodePassword('ArahTimurLaut12'),
+            password: encodePassword(initialPassword),
             noTelp: row.phone?.trim() ? row.phone.trim() : null,
             email: null,
             roleId,
@@ -639,6 +667,7 @@ export class UserService implements IuserService {
           },
         });
         result.inserted += 1;
+        result.initialPasswords.push({ nik, password: initialPassword });
         if (savedPhoto) result.photoSaved += 1;
         else result.photoMissing += 1;
       } catch {
@@ -727,34 +756,12 @@ export type WebImportResult = {
   photoSaved: number;
   photoMissing: number;
   failed: number;
+  initialPasswords: { nik: string; password: string }[];
 };
 
 function toBuffer(value: Buffer | Uint8Array | null): Buffer | null {
   if (!value) return null;
   if (Buffer.isBuffer(value)) return value;
   if (value instanceof Uint8Array) return Buffer.from(value);
-  return null;
-}
-
-function sniffImage(buffer: Buffer): { mime: string; ext: string } | null {
-  if (buffer.length > 3 && buffer[0] === 0xff && buffer[1] === 0xd8) {
-    return { mime: 'image/jpeg', ext: 'jpg' };
-  }
-  if (buffer.length > 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e) {
-    return { mime: 'image/png', ext: 'png' };
-  }
-  if (buffer.subarray(0, 3).toString('ascii') === 'GIF') {
-    return { mime: 'image/gif', ext: 'gif' };
-  }
-  if (buffer.length > 2 && buffer[0] === 0x42 && buffer[1] === 0x4d) {
-    return { mime: 'image/bmp', ext: 'bmp' };
-  }
-  if (
-    buffer.length > 12 &&
-    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return { mime: 'image/webp', ext: 'webp' };
-  }
   return null;
 }

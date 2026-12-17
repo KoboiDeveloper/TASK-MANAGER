@@ -39,7 +39,7 @@ export class NotificationsController {
       });
       return new CommonResponse('Subscribed', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 
@@ -50,7 +50,7 @@ export class NotificationsController {
       const data = await this.push.unsubscribe(req.user!.nik, dto.endpoint);
       return new CommonResponse('Unsubscribed', HttpStatus.OK, data);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 }

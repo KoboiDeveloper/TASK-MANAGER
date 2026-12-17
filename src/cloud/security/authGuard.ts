@@ -1,4 +1,10 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Request } from 'express';
 import { ConfigService } from '@nestjs/config';
@@ -37,8 +43,7 @@ export class AuthGuard implements CanActivate {
         secret: this.cloudSecret(),
         issuer: this.cloudIssuer(),
       });
-      const tokenType = request.user?.type;
-      if (tokenType === 'refresh' || tokenType === 'ws') {
+      if (request.user?.type !== 'access') {
         throw new UnauthorizedException('Invalid token type');
       }
     } catch {
@@ -47,27 +52,34 @@ export class AuthGuard implements CanActivate {
 
     const userInDb = await this.prisma.dT_USER.findUnique({
       where: { nik: request.user!.nik },
-      select: { statusActive: true },
+      select: { statusActive: true, mustChangePassword: true },
     });
     if (!userInDb?.statusActive) throw new SuspendedUserException();
+    if (userInDb.mustChangePassword && !this.isPasswordChangeAllowed(request)) {
+      throw new ForbiddenException('Password change required');
+    }
 
     return true;
   }
 
+  private isPasswordChangeAllowed(request: Request): boolean {
+    const raw = request.originalUrl || request.url || request.path || '';
+    const path = raw.split('?')[0].replace(/\/+$/, '');
+    const allowed = [
+      '/api/cloud/auth/change-password',
+      '/api/cloud/auth/user-info',
+      '/api/cloud/auth/logout',
+      '/api/cloud/auth/refresh',
+    ];
+    return allowed.some((item) => path === item || path.endsWith(item));
+  }
+
   private cloudSecret(): string {
-    return (
-      this.config.get<string>('CLOUD_SECRET_KEY') ||
-      this.config.get<string>('SECRET_KEY') ||
-      'CLOUDSTORAGE_SECRET'
-    );
+    return this.mustGetEnv('CLOUD_SECRET_KEY');
   }
 
   private cloudIssuer(): string {
-    return (
-      this.config.get<string>('CLOUD_ISSUER_STAMP') ||
-      this.config.get<string>('ISSUER_STAMP') ||
-      'CloudStorageAMS'
-    );
+    return this.mustGetEnv('CLOUD_ISSUER_STAMP');
   }
 
   private extractToken(request: Request): string | undefined {

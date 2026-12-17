@@ -8,9 +8,12 @@ import {
   Post,
   Query,
   Req,
+  Res,
+  StreamableFile,
   UseGuards,
 } from '@nestjs/common';
-import { Request } from 'express';
+import { Request, Response } from 'express';
+import { safeContentHeaders } from '../../common/safeContentHeaders';
 import { ShareService } from './share.service';
 import { AuthGuard } from '../security/authGuard';
 import { CommonResponse } from '../common/commonResponse';
@@ -109,6 +112,23 @@ export class ShareController {
     } catch (err) {
       return handleException(err);
     }
+  }
+
+  @Get('public/:token/content')
+  async publicContent(
+    @Param('token') token: string,
+    @Query('password') password: string | undefined,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const file = await this.shareService.openPublicFile(token, password);
+    const headers = safeContentHeaders(file.mimeType, file.name);
+    res.setHeader('Content-Type', headers.contentType);
+    res.setHeader('Content-Disposition', headers.disposition);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Length', file.buffer.length);
+    return new StreamableFile(file.buffer);
   }
 
   @Get('public/:token')

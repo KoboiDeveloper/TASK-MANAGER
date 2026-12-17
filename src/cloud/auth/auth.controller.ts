@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   HttpCode,
+  HttpException,
   HttpStatus,
   Patch,
   Post,
@@ -24,6 +25,7 @@ import { WorkspaceHandoffRedeemRequest } from './dto/request/workspaceHandoffReq
 import { ChangePasswordRequest } from './dto/request/changePasswordRequest';
 import { AuthGuard } from '../security/authGuard';
 import { handleException } from '../utils/handleException';
+import { clientAddress, throttleKey } from '../../common/authThrottle';
 
 @Controller('api/cloud/auth')
 export class AuthController {
@@ -71,6 +73,9 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
+      const nik = request.nik?.trim() || 'unknown';
+      throttleKey(`cloud-login:${nik}`, 10, 60_000);
+      throttleKey(`cloud-login-ip:${clientAddress(req)}`, 30, 60_000);
       const ua = req.headers['user-agent'];
       const result = await this.authService.validateUser(
         request,
@@ -79,6 +84,7 @@ export class AuthController {
       this.setAuthCookies(res, result);
       return new CommonResponse('Login Successful', HttpStatus.OK, result);
     } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
       return handleException(err);
     }
   }
@@ -128,20 +134,25 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   async forgotPassword(@Body() body: ForgotPasswordRequest) {
     try {
+      throttleKey(`cloud-forgot:${body.nik?.trim() || 'unknown'}`, 5, 60_000);
       const message = await this.authService.sendForgotPassword(body);
       return new CommonResponse(message, HttpStatus.OK, message);
     } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
       return handleException(err);
     }
   }
 
   @Post('verify-otp')
   @HttpCode(HttpStatus.OK)
-  async verifyOtp(@Body() body: VerifyOtpRequest) {
+  async verifyOtp(@Req() req: Request, @Body() body: VerifyOtpRequest) {
     try {
+      throttleKey(`cloud-verify:${clientAddress(req)}`, 20, 60_000);
+      throttleKey(`cloud-verify-otp:${body.otp?.trim() || 'unknown'}`, 5, 15 * 60_000);
       const result = await this.authService.verifyOtp(body.otp);
       return new CommonResponse('OTP valid', HttpStatus.OK, result);
     } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
       return handleException(err);
     }
   }
@@ -149,10 +160,13 @@ export class AuthController {
   @Post('reset-password')
   @HttpCode(HttpStatus.OK)
   async resetPassword(
+    @Req() req: Request,
     @Body() body: CloudResetPasswordRequest,
     @Res({ passthrough: true }) res: Response,
   ) {
     try {
+      throttleKey(`cloud-reset:${clientAddress(req)}`, 20, 60_000);
+      throttleKey(`cloud-reset-otp:${body.otp?.trim() || 'unknown'}`, 5, 15 * 60_000);
       const result = await this.authService.resetPasswordWithOtp(body);
       if (body.autoLogin && result.tokens) {
         this.setAuthCookies(res, result.tokens);
@@ -164,6 +178,7 @@ export class AuthController {
         mustChangePassword: false,
       });
     } catch (err) {
+      if (err instanceof HttpException && err.getStatus() === HttpStatus.TOO_MANY_REQUESTS) throw err;
       return handleException(err);
     }
   }

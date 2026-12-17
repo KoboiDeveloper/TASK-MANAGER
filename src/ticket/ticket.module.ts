@@ -7,6 +7,8 @@ import { MulterModule } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { UserModule } from '../user/user.module';
 import { StorageModule } from '../storage/storage.module';
+import { AuthGuard } from '../security/authGuard';
+import { RolesGuard } from '../security/roles.guard';
 @Module({
   imports: [
     StorageModule,
@@ -21,6 +23,6 @@ import { StorageModule } from '../storage/storage.module';
     }),
   ],
   controllers: [TicketController],
-  providers: [TicketService, TicketCorrectionService, PosSqlService],
+  providers: [TicketService, TicketCorrectionService, PosSqlService, AuthGuard, RolesGuard],
 })
 export class TicketModule {}

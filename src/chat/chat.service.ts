@@ -107,17 +107,31 @@ export class ChatService {
     private readonly push: PushService,
   ) {}
 
-  private async resolveTask(taskId: string) {
+  private async resolveTask(taskId: string, nik: string) {
     const raw = (taskId || '').trim();
     if (!raw) return null;
     const isGuid = /^[0-9a-fA-F-]{36}$/.test(raw);
-    return this.prisma.dT_TASK.findFirst({
+    const task = await this.prisma.dT_TASK.findFirst({
       where: isGuid ? { id: raw } : { shortId: raw.toLowerCase() },
       include: {
-        project: { select: { id: true, name: true, color: true } },
+        project: { select: { id: true, name: true, color: true, createdBy: true } },
         assignees: { include: { user: { select: { nik: true, nama: true } } } },
       },
     });
+    if (!task) return null;
+    const actor = nik.trim();
+    if (task.project.createdBy?.trim() === actor) return task;
+    const user = await this.prisma.dT_USER.findUnique({
+      where: { nik: actor },
+      select: { roleId: true },
+    });
+    if (user?.roleId === 'SUPER') return task;
+    const member = await this.prisma.dT_MEMBER_PROJECT.findFirst({
+      where: { projectId: task.project.id, nik: actor },
+      select: { id: true },
+    });
+    if (!member) return null;
+    return task;
   }
 
   private parseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -583,6 +597,7 @@ export class ChatService {
     await this.prisma.dT_CHAT_MEMBER.delete({
       where: { roomId_nik: { roomId, nik } },
     });
+    this.gateway.leaveUserFromRoom(nik, roomId);
 
     if (room.type === 'group') {
       const user = await this.prisma.dT_USER.findUnique({
@@ -677,7 +692,7 @@ export class ChatService {
       }
       const taskId = String((dto.taskRef as TaskRef).taskId || '');
       if (taskId) {
-        const task = await this.resolveTask(taskId);
+        const task = await this.resolveTask(taskId, nik);
         if (task) {
           const ref: TaskRef = {
             taskId: task.id,
@@ -742,6 +757,20 @@ export class ChatService {
       eventJson = JSON.stringify(event);
     }
 
+    const requestedReply = dto.replyToId?.trim() || '';
+    let replyToId: string | null = null;
+    let replySenderNik: string | null = null;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedReply)) {
+      const parent = await this.prisma.dT_CHAT_MESSAGE.findUnique({
+        where: { id: requestedReply },
+        select: { roomId: true, senderNik: true },
+      });
+      if (parent?.roomId === roomId) {
+        replyToId = requestedReply;
+        replySenderNik = parent.senderNik?.trim() || null;
+      }
+    }
+
     const created = await this.prisma.$transaction(async (tx) => {
       const msg = await tx.dT_CHAT_MESSAGE.create({
         data: {
@@ -753,7 +782,7 @@ export class ChatService {
           attachmentsJson,
           pollJson,
           eventJson,
-          replyToId: dto.replyToId || null,
+          replyToId,
           reactionsJson: '[]',
           readByJson: JSON.stringify([nik]),
         },
@@ -806,22 +835,15 @@ export class ChatService {
     const recipientNiks = members.map((m) => m.nik.trim()).filter((n) => n !== nik);
     const chatUrl = `/dashboard/chat/${roomId}`;
 
-    if (dto.replyToId) {
-      const parent = await this.prisma.dT_CHAT_MESSAGE.findUnique({
-        where: { id: dto.replyToId },
-        select: { senderNik: true },
+    if (replyToId && replySenderNik && replySenderNik !== nik && replySenderNik !== 'system') {
+      this.push.notifyUser(replySenderNik, {
+        type: 'chat.reply',
+        title: 'Balasan pesan',
+        body: `${senderName}: ${preview}`,
+        url: chatUrl,
+        tag: `chat-reply-${replyToId}`,
+        data: { roomId, messageId: mapped.id },
       });
-      const replyTarget = parent?.senderNik?.trim();
-      if (replyTarget && replyTarget !== nik && replyTarget !== 'system') {
-        this.push.notifyUser(replyTarget, {
-          type: 'chat.reply',
-          title: 'Balasan pesan',
-          body: `${senderName}: ${preview}`,
-          url: chatUrl,
-          tag: `chat-reply-${dto.replyToId}`,
-          data: { roomId, messageId: mapped.id },
-        });
-      }
     }
 
     if (type === 'task') {
@@ -994,7 +1016,7 @@ export class ChatService {
 
   async pinTask(nik: string, roomId: string, taskId: string): Promise<TaskRef[]> {
     await this.assertMember(roomId, nik);
-    const task = await this.resolveTask(taskId);
+    const task = await this.resolveTask(taskId, nik);
     if (!task) throw new NotFoundException('Task not found');
 
     const ref: TaskRef = {
@@ -1066,7 +1088,7 @@ export class ChatService {
 
   async unpinTask(nik: string, roomId: string, taskId: string): Promise<TaskRef[]> {
     await this.assertMember(roomId, nik);
-    const task = await this.resolveTask(taskId);
+    const task = await this.resolveTask(taskId, nik);
     const resolvedId = task?.id || taskId;
     await this.prisma.dT_CHAT_PINNED_TASK.deleteMany({ where: { roomId, taskId: resolvedId } });
     this.gateway.emitToRoom(roomId, 'task:unpinned', { roomId, taskId: resolvedId });

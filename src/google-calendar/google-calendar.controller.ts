@@ -62,6 +62,7 @@ export class GoogleCalendarController {
 
   @Get('callback')
   async callback(
+    @Req() req: Request,
     @Query('code') code: string | undefined,
     @Query('state') state: string | undefined,
     @Query('error') error: string | undefined,
@@ -74,7 +75,21 @@ export class GoogleCalendarController {
           this.googleCal.frontendRedirect(false, String(error), returnOrigin),
         );
       }
-      const result = await this.googleCal.handleCallback(code, state);
+      const cookies = (req.cookies as Record<string, string>) || {};
+      const header = req.headers.authorization;
+      const bearer =
+        typeof header === 'string' && header.startsWith('Bearer ')
+          ? header.slice(7).trim()
+          : undefined;
+      let actorNik: string;
+      try {
+        actorNik = await this.googleCal.assertAccessNik(cookies.access_token || bearer);
+      } catch {
+        return res.redirect(
+          this.googleCal.frontendRedirect(false, 'login_required', returnOrigin),
+        );
+      }
+      const result = await this.googleCal.handleCallback(code, state, actorNik);
       return res.redirect(
         this.googleCal.frontendRedirect(
           true,

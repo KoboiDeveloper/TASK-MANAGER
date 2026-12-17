@@ -16,13 +16,17 @@ export class OwnerGuard implements CanActivate {
   constructor(private reflector: Reflector) {}
 
   canActivate(context: ExecutionContext): boolean {
+    const request = context.switchToHttp().getRequest<RequestWithUser>();
+    if (request.method === 'OPTIONS') return true;
+
     const needOwner = this.reflector.getAllAndOverride<boolean>(OWN_KEY, [
       context.getHandler(),
       context.getClass(),
     ]);
-    if (!needOwner) return true;
+    if (!needOwner) {
+      throw new ForbiddenException('Ownership check is required');
+    }
 
-    const request = context.switchToHttp().getRequest<RequestWithUser>();
     const userNik = request.user?.nik;
     const roleId = request.user?.roleId;
     const paramNik = request.params?.nik;

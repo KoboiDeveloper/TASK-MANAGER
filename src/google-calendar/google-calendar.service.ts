@@ -3,6 +3,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -50,6 +51,7 @@ export type GoogleCalendarEvent = {
 @Injectable()
 export class GoogleCalendarService {
   private readonly logger = new Logger(GoogleCalendarService.name);
+  private readonly usedOAuthNonces = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -158,7 +160,20 @@ export class GoogleCalendarService {
     return undefined;
   }
 
-  async handleCallback(code: string | undefined, state: string | undefined) {
+  async assertAccessNik(token: string | undefined): Promise<string> {
+    if (!token?.trim()) throw new UnauthorizedException('Login required');
+    const payload = await this.jwt.verifyAsync<{ nik?: string; type?: string }>(token, {
+      secret: this.mustGet('SECRET_KEY'),
+      issuer: this.mustGet('ISSUER_STAMP'),
+    });
+    const nik = payload?.nik?.trim();
+    if (payload?.type !== 'access' || !nik) {
+      throw new UnauthorizedException('Login required');
+    }
+    return nik;
+  }
+
+  async handleCallback(code: string | undefined, state: string | undefined, actorNik: string) {
     if (!code?.trim() || !state?.trim()) {
       throw new BadRequestException('code/state OAuth hilang');
     }
@@ -171,9 +186,13 @@ export class GoogleCalendarService {
     } catch {
       throw new BadRequestException('State OAuth tidak valid atau kedaluwarsa');
     }
-    if (payload.typ !== 'google_cal_oauth' || !payload.nik) {
+    if (payload.typ !== 'google_cal_oauth' || !payload.nik || !payload.nonce) {
       throw new BadRequestException('State OAuth tidak valid');
     }
+    if (payload.nik.trim() !== actorNik.trim()) {
+      throw new BadRequestException('State OAuth tidak cocok dengan sesi');
+    }
+    this.consumeOAuthNonce(payload.nonce);
 
     const tokens = await this.oauth.exchangeCode(code.trim());
     if (!tokens.refresh_token) {
@@ -839,6 +858,19 @@ export class GoogleCalendarService {
       accountEmail,
       syncedFromZimbra,
     };
+  }
+
+  private consumeOAuthNonce(nonce: string) {
+    const now = Date.now();
+    if (this.usedOAuthNonces.size > 2000) {
+      for (const [key, exp] of this.usedOAuthNonces) {
+        if (exp < now) this.usedOAuthNonces.delete(key);
+      }
+    }
+    if (this.usedOAuthNonces.has(nonce)) {
+      throw new BadRequestException('State OAuth sudah dipakai');
+    }
+    this.usedOAuthNonces.set(nonce, now + 15 * 60 * 1000);
   }
 
   private mustGet(key: string): string {

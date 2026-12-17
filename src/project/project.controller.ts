@@ -40,6 +40,8 @@ import {
   UpdateViewRequest,
 } from './dto/request';
 import { AuthGuard } from '../security/authGuard';
+import { RolesGuard } from '../security/roles.guard';
+import { Roles } from '../security/roles.decorator';
 import { ProjectMemberGuard } from '../security/project-member.guard';
 import { ProjectRoles } from '../security/project-roles.decorator';
 import { EProjectRole } from '../constant/EProjectRole';
@@ -47,6 +49,10 @@ import { CommonResponse } from '../common/commonResponse';
 import { handleException } from '../utils/handleException';
 import { AllowArchivedProject } from '../security/AllowArchivedProject.decorator';
 import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
+import { diskStorage } from 'multer';
+import { randomUUID } from 'crypto';
+import { tmpdir } from 'os';
+import { extname } from 'path';
 import { DT_USER } from '@prisma/client';
 import { ownTaskResponse } from './dto/response';
 
@@ -71,8 +77,8 @@ export class ProjectController {
     try {
       const responseGetOwnTask: ownTaskResponse[] = await this.projectService.taskOwn(user.nik);
       return new CommonResponse('Get Own Tasks successfully', HttpStatus.OK, responseGetOwnTask);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -82,8 +88,8 @@ export class ProjectController {
       const roleId = req.user?.roleId ? String(req.user.roleId) : undefined;
       const data = await this.projectService.ownProjects(req.user!.nik, roleId);
       return new CommonResponse('Get Own projects success', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -93,8 +99,8 @@ export class ProjectController {
     try {
       const data = await this.projectService.findOne(projectId);
       return new CommonResponse('Get project success', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -107,8 +113,8 @@ export class ProjectController {
         limit ? parseInt(limit, 10) : 50,
       );
       return new CommonResponse('Get project activities success', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -120,8 +126,8 @@ export class ProjectController {
     try {
       const projectId = await this.projectService.create(req.user!.nik, dto);
       return new CommonResponse('Project created successfully', HttpStatus.CREATED, { projectId });
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -150,8 +156,8 @@ export class ProjectController {
     try {
       const deleteProject = await this.projectService.deleteProjectById(projectId);
       return new CommonResponse('Project deleted successfully', HttpStatus.OK, deleteProject);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -175,8 +181,8 @@ export class ProjectController {
       );
 
       return new CommonResponse('Project members synced successfully', HttpStatus.OK, finalMembers);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -220,13 +226,14 @@ export class ProjectController {
 
       const updated = await this.projectService.moveTask(projectId, taskId, payload);
       return new CommonResponse('Task moved successfully', HttpStatus.OK, updated);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Post(':projectId/task')
   @UseGuards(ProjectMemberGuard)
+  @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   async createTask(
     @Param('projectId') projectId: string,
     @Body() dto: CreateTaskProjectRequest,
@@ -235,8 +242,8 @@ export class ProjectController {
     try {
       const taskId = await this.projectService.createTask(projectId, req.user!.nik, dto);
       return new CommonResponse('Task created successfully', HttpStatus.CREATED, { taskId });
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -257,8 +264,8 @@ export class ProjectController {
     try {
       const data = await this.projectService.setTaskCover(taskId, cover, req.user?.nik);
       return new CommonResponse('Task cover uploaded successfully', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -272,13 +279,14 @@ export class ProjectController {
     try {
       const data = await this.projectService.clearTaskCover(taskId, req.user?.nik);
       return new CommonResponse('Task cover removed successfully', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   // ====== UPLOAD / TAMBAH ATTACHMENT KE TASK ======
   @Post('tasks/:taskId/attachments')
+  @UseGuards(ProjectMemberGuard)
   @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   @UseInterceptors(FilesInterceptor('attachments', 10)) // field name: attachments
   async uploadTaskAttachments(
@@ -296,12 +304,13 @@ export class ProjectController {
         taskId,
         count: attachments?.length ?? 0,
       });
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Get('tasks/:taskId/attachments')
+  @UseGuards(ProjectMemberGuard)
   async getTaskAttachments(@Param('taskId') taskId: string) {
     try {
       const attachmentsTask = await this.projectService.getTaskAttachments(taskId);
@@ -310,13 +319,14 @@ export class ProjectController {
         HttpStatus.OK,
         attachmentsTask,
       );
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   // ====== DELETE ATTACHMENT BULK DARI TASK ======
   @Delete('tasks/:taskId/attachments')
+  @UseGuards(ProjectMemberGuard)
   @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   async deleteTaskAttachments(@Param('taskId') taskId: string, @Body() body: { id: string[] }) {
     try {
@@ -326,13 +336,14 @@ export class ProjectController {
         taskId,
         deletedIds: body.id,
       });
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   // ====== TASK COMMENTS ======
   @Get('tasks/:taskId/comments')
+  @UseGuards(ProjectMemberGuard)
   async listTaskComments(
     @Param('taskId') taskId: string,
     @Req() req: Request & { user?: AuthUser },
@@ -340,12 +351,13 @@ export class ProjectController {
     try {
       const data = await this.projectService.listTaskComments(taskId, req.user?.nik || '');
       return new CommonResponse('Get task comments successfully', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Post('tasks/:taskId/comments')
+  @UseGuards(ProjectMemberGuard)
   async createTaskComment(
     @Param('taskId') taskId: string,
     @Body() body: CreateTaskCommentRequest,
@@ -358,12 +370,13 @@ export class ProjectController {
         body,
       );
       return new CommonResponse('Comment created successfully', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Post('comments/:commentId/reactions')
+  @UseGuards(ProjectMemberGuard)
   async toggleTaskCommentReaction(
     @Param('commentId') commentId: string,
     @Body() body: ToggleTaskCommentReactionRequest,
@@ -376,13 +389,14 @@ export class ProjectController {
         body,
       );
       return new CommonResponse('Reaction updated successfully', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Patch('task/:taskId')
   @UseGuards(ProjectMemberGuard)
+  @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   async updateTask(
     @Req() _req: Request & { user?: AuthUser },
     @Param('taskId') taskId: string,
@@ -392,8 +406,8 @@ export class ProjectController {
     try {
       const updated = await this.projectService.updateTask(taskId, data, _req.user?.nik);
       return new CommonResponse('Task updated successfully', HttpStatus.OK, updated);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -405,7 +419,7 @@ export class ProjectController {
       const deleteTask = await this.projectService.deleteTaskId(taskId, req.user?.nik);
       return new CommonResponse('Task delete successfully', HttpStatus.OK, deleteTask);
     } catch (e: any) {
-      return handleException(e?.message || String(e));
+      return handleException(e);
     }
   }
 
@@ -415,6 +429,7 @@ export class ProjectController {
 
   @Post('task/:taskId/subtask')
   @UseGuards(ProjectMemberGuard)
+  @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   async addSubTask(
     @Param('taskId') taskId: string,
     @Body() dto: AddSubTaskRequest,
@@ -423,13 +438,14 @@ export class ProjectController {
     try {
       const detail = await this.projectService.addSubTask(taskId, dto, req.user!.nik);
       return new CommonResponse('Task detail added successfully', HttpStatus.CREATED, detail);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Put('subtask/:subtaskId')
   @UseGuards(ProjectMemberGuard)
+  @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   async updateSubTask(
     @Param('subtaskId') subtaskId: string,
     @Body() dto: UpdateSubTaskRequest,
@@ -441,6 +457,7 @@ export class ProjectController {
 
   @Delete('subtask/:subtaskId')
   @UseGuards(ProjectMemberGuard)
+  @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   async deleteSubTask(@Param('subtaskId') subtaskId: string) {
     const res = await this.projectService.deleteSubTask(subtaskId);
     return new CommonResponse(res.message, HttpStatus.OK, null);
@@ -448,6 +465,7 @@ export class ProjectController {
 
   @Patch('subtask/:subtaskId/move')
   @UseGuards(ProjectMemberGuard)
+  @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   async moveSubTask(@Param('subtaskId') subtaskId: string, @Body() body: MoveSubTaskRequest) {
     const updated = await this.projectService.moveSubTask(subtaskId, body);
     return new CommonResponse('Subtask moved successfully', HttpStatus.OK, updated);
@@ -472,8 +490,8 @@ export class ProjectController {
 
       const created = await this.projectService.promoteSubTask(projectId, subtaskId, payload);
       return new CommonResponse('Subtask promoted to task successfully', HttpStatus.OK, created);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -488,12 +506,13 @@ export class ProjectController {
     try {
       const created = await this.projectService.demoteTask(projectId, taskId, body);
       return new CommonResponse('Task demoted to subtask successfully', HttpStatus.OK, created);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Patch('tasks/:taskId/subtasks/:subTaskId/assignees')
+  @UseGuards(ProjectMemberGuard)
   async syncSubTaskAssignees(
     @Param('taskId') taskId: string,
     @Param('subTaskId') subTaskId: string,
@@ -510,8 +529,8 @@ export class ProjectController {
         HttpStatus.OK,
         syncSubTaskAssignees,
       );
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -535,8 +554,8 @@ export class ProjectController {
         req.user?.nik,
       );
       return new CommonResponse('Add section successfully', HttpStatus.OK, section);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -555,8 +574,8 @@ export class ProjectController {
         afterId: body.afterId ?? null,
       });
       return new CommonResponse('Section moved successfully', HttpStatus.OK, updated);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -579,8 +598,8 @@ export class ProjectController {
         req.user?.nik,
       );
       return new CommonResponse('Section deleted successfully', HttpStatus.OK, deleted);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -593,10 +612,10 @@ export class ProjectController {
     @Body() body: { name?: string; category?: string },
   ) {
     try {
-      const updated = await this.projectService.updateSection(sectionId, body);
+      const updated = await this.projectService.updateSection(projectId, sectionId, body);
       return new CommonResponse('Section renamed successfully', HttpStatus.OK, updated);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -610,8 +629,8 @@ export class ProjectController {
     try {
       const tasks = await this.projectService.findTasksAndSections(projectId, viewId);
       return new CommonResponse('Get Tasks success', HttpStatus.OK, tasks);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -625,8 +644,8 @@ export class ProjectController {
     try {
       const views = await this.projectService.getProjectViews(projectId);
       return new CommonResponse('Get project views success', HttpStatus.OK, views);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -636,8 +655,8 @@ export class ProjectController {
     try {
       const views = await this.projectService.getProjectViews(projectId);
       return new CommonResponse('Get project views success', HttpStatus.OK, views);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -653,8 +672,8 @@ export class ProjectController {
         dto.settings,
       );
       return new CommonResponse('View created successfully', HttpStatus.CREATED, view);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -665,8 +684,8 @@ export class ProjectController {
     try {
       const items = await this.projectService.listProjectGalleryItems(projectId);
       return new CommonResponse('Get project gallery success', HttpStatus.OK, items);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -684,8 +703,8 @@ export class ProjectController {
         req.user?.nik,
       );
       return new CommonResponse('Get gallery item success', HttpStatus.OK, item);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -694,6 +713,13 @@ export class ProjectController {
   @ProjectRoles(EProjectRole.OWNER, EProjectRole.EDITOR)
   @UseInterceptors(
     FilesInterceptor('files', 20, {
+      storage: diskStorage({
+        destination: tmpdir(),
+        filename: (_req, file, cb) => {
+          const ext = extname(file.originalname || '').slice(0, 32);
+          cb(null, `gallery-up-${Date.now()}-${randomUUID()}${ext}`);
+        },
+      }),
       limits: { fileSize: 100 * 1024 * 1024 },
     }),
   )
@@ -738,8 +764,8 @@ export class ProjectController {
         },
       );
       return new CommonResponse('Gallery item created successfully', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -760,8 +786,8 @@ export class ProjectController {
         req.user?.nik,
       );
       return new CommonResponse('Gallery item updated', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -782,8 +808,8 @@ export class ProjectController {
         req.user?.nik,
       );
       return new CommonResponse('Gallery file note updated', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -802,8 +828,8 @@ export class ProjectController {
         req.user?.nik,
       );
       return new CommonResponse(message, HttpStatus.OK, { projectId, deletedIds: body?.ids || [] });
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -821,8 +847,8 @@ export class ProjectController {
         req.user?.nik,
       );
       return new CommonResponse('Get gallery comments success', HttpStatus.OK, comments);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -843,8 +869,8 @@ export class ProjectController {
         req.user?.nik || '',
       );
       return new CommonResponse('Gallery comment created', HttpStatus.OK, comment);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -867,8 +893,8 @@ export class ProjectController {
         req.user?.nik || '',
       );
       return new CommonResponse('Gallery reaction updated', HttpStatus.OK, comment);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -883,8 +909,8 @@ export class ProjectController {
     try {
       const moved = await this.projectService.moveView(projectId, viewId, dto);
       return new CommonResponse('View moved successfully', HttpStatus.OK, moved);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -899,8 +925,8 @@ export class ProjectController {
     try {
       const updated = await this.projectService.updateView(projectId, viewId, dto);
       return new CommonResponse('View updated successfully', HttpStatus.OK, updated);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -911,8 +937,8 @@ export class ProjectController {
     try {
       const res = await this.projectService.deleteView(projectId, viewId);
       return new CommonResponse('View deleted successfully', HttpStatus.OK, res);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -929,8 +955,8 @@ export class ProjectController {
     try {
       const data = await this.projectService.getWhiteboard(projectId, viewId);
       return new CommonResponse('Get whiteboard success', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -952,18 +978,20 @@ export class ProjectController {
         Array.isArray(body?.objects) ? body.objects : [],
       );
       return new CommonResponse('Whiteboard saved', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Post('cron/trigger-daily-digest')
+  @UseGuards(RolesGuard)
+  @Roles('SUPER')
   async triggerDailyDigest() {
     try {
       const result = await this.projectService.triggerDailyDigest();
       return new CommonResponse('Daily digest triggered successfully', HttpStatus.OK, result);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 }

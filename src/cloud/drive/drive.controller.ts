@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Param,
   Patch,
+  BadRequestException,
   Post,
   Query,
   Req,
@@ -22,6 +23,7 @@ import { join } from 'path';
 import { randomUUID } from 'crypto';
 import { Request, Response } from 'express';
 import { DriveService } from './drive.service';
+import { safeContentHeaders } from '../../common/safeContentHeaders';
 import { AuthGuard } from '../security/authGuard';
 import { CommonResponse } from '../common/commonResponse';
 import { handleException } from '../utils/handleException';
@@ -159,7 +161,7 @@ export class DriveController {
     @Query('folderId') folderId?: string,
   ) {
     try {
-      if (!file) throw new Error('File is required');
+      if (!file) throw new BadRequestException('File is required');
       const user = req['user'] as { nik: string };
       const localPath = (file as any).path || join(file.destination || tmpdir(), file.filename);
       const data = await this.driveService.uploadFile(user.nik, file, folderId, localPath);
@@ -190,9 +192,11 @@ export class DriveController {
     try {
       const user = req['user'] as { nik: string };
       const { buffer, name, mimeType } = await this.driveService.getPreviewBuffer(user.nik, id);
-      const safeName = name.replace(/[^\w.\- ()[\]]+/g, '_');
-      res.setHeader('Content-Type', mimeType);
-      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+      const headers = safeContentHeaders(mimeType, name);
+      res.setHeader('Content-Type', headers.contentType);
+      res.setHeader('Content-Disposition', headers.disposition);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       res.setHeader('Cache-Control', 'private, max-age=120');
       res.setHeader('Content-Length', buffer.length);
       return new StreamableFile(buffer);

@@ -8,8 +8,10 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import { UserService } from './user.service';
 import { AuthGuard } from '../security/authGuard';
 import { RolesGuard } from '../security/roles.guard';
@@ -83,9 +85,12 @@ export class UserController {
 
   @Post('add')
   @Roles(ERole.SUPER, ERole.ADMIN)
-  async add(@Body() body: RegisterRequest) {
+  async add(
+    @Body() body: RegisterRequest,
+    @Req() req: Request & { user?: { roleId?: string } },
+  ) {
     try {
-      const user = await this.userService.create(body);
+      const user = await this.userService.create(body, req.user?.roleId);
       return new CommonResponse('User created', HttpStatus.OK, user);
     } catch (err) {
       return handleException(err);
@@ -94,9 +99,13 @@ export class UserController {
 
   @Patch(':nik')
   @Roles(ERole.SUPER, ERole.ADMIN)
-  async update(@Param('nik') nik: string, @Body() body: UpdateUserRequest) {
+  async update(
+    @Param('nik') nik: string,
+    @Body() body: UpdateUserRequest,
+    @Req() req: Request & { user?: { roleId?: string } },
+  ) {
     try {
-      const user = await this.userService.updateUser(nik, body);
+      const user = await this.userService.updateUser(nik, body, req.user?.roleId);
       return new CommonResponse('User updated', HttpStatus.OK, user);
     } catch (err) {
       return handleException(err);
@@ -116,12 +125,17 @@ export class UserController {
 
   @Patch(':nik/reset-password')
   @Roles(ERole.SUPER, ERole.ADMIN)
-  async resetPassword(@Param('nik') nik: string, @Body() body: ResetPasswordRequest) {
+  async resetPassword(
+    @Param('nik') nik: string,
+    @Body() body: ResetPasswordRequest,
+    @Req() req: Request & { user?: { roleId?: string } },
+  ) {
     try {
       const result = await this.userService.resetPassword(
         nik,
         body.password,
         body.requirePasswordChange !== false,
+        req.user?.roleId,
       );
       return new CommonResponse('Password reset', HttpStatus.OK, result);
     } catch (err) {

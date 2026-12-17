@@ -6,7 +6,20 @@ type PosConfig = {
   port: number;
   user: string;
   password: string;
+  encrypt: boolean;
+  trustServerCertificate: boolean;
 };
+
+function sqlTls(params: Record<string, string>): Pick<PosConfig, 'encrypt' | 'trustServerCertificate'> {
+  const encrypt = (params.encrypt || '').trim().toUpperCase();
+  if (encrypt === 'DANGER_PLAINTEXT' || encrypt === 'FALSE') {
+    return { encrypt: false, trustServerCertificate: true };
+  }
+  return {
+    encrypt: true,
+    trustServerCertificate: (params.trustservercertificate || '').trim().toLowerCase() === 'true',
+  };
+}
 
 function parseDatabaseUrl(raw: string): PosConfig {
   const body = raw.replace(/^sqlserver:\/\//i, '');
@@ -26,7 +39,13 @@ function parseDatabaseUrl(raw: string): PosConfig {
   if (!server || !params.user || params.password === undefined) {
     throw new Error('DATABASE_URL tidak lengkap untuk koneksi POS_SERVER');
   }
-  return { server, port: Number.isFinite(port) ? port : 1433, user: params.user, password: params.password };
+  return {
+    server,
+    port: Number.isFinite(port) ? port : 1433,
+    user: params.user,
+    password: params.password,
+    ...sqlTls(params),
+  };
 }
 
 export type ProcInput = {
@@ -67,7 +86,10 @@ export class PosSqlService implements OnModuleDestroy {
       user: parsed.user,
       password: parsed.password,
       database: 'POS_SERVER',
-      options: { encrypt: false, trustServerCertificate: true },
+      options: {
+        encrypt: parsed.encrypt,
+        trustServerCertificate: parsed.trustServerCertificate,
+      },
       pool: { max: 5, min: 0, idleTimeoutMillis: 30_000 },
     });
     this.pool = await pool.connect();

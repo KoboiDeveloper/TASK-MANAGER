@@ -51,8 +51,8 @@ export class UserController {
       const usrResponse = await this.userService.UsrHRIS(search, limitNum, offset);
 
       return new CommonResponse('HRIS List', HttpStatus.OK, usrResponse);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -62,12 +62,11 @@ export class UserController {
     try {
       const data = await this.userService.listDepartments();
       return new CommonResponse('Departments', HttpStatus.OK, data);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
-  @Roles('SUPER')
   @Get()
   async findAll(
     @Query('limit') limit?: string,
@@ -90,8 +89,8 @@ export class UserController {
 
       const userResponse: ResponseListUsersDto[] = await this.userService.findAll();
       return new CommonResponse('Users List', HttpStatus.OK, userResponse);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -100,8 +99,8 @@ export class UserController {
     try {
       const userResponse: ResponseUserContains[] = await this.userService.findContains(nik);
       return new CommonResponse('Users List', HttpStatus.OK, userResponse);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -114,7 +113,7 @@ export class UserController {
         { name: 'photo', maxCount: 1 },
         { name: 'file', maxCount: 1 },
       ],
-      { storage: multer.memoryStorage() },
+      { storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } },
     ),
   )
   async register(
@@ -126,8 +125,8 @@ export class UserController {
       const photoFile = files?.photo?.[0] || files?.file?.[0];
       const result = await this.userService.create(request, photoFile);
       return new CommonResponse('Register Successfully', HttpStatus.CREATED, result);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -141,7 +140,7 @@ export class UserController {
         { name: 'photo', maxCount: 1 },
         { name: 'file', maxCount: 1 },
       ],
-      { storage: multer.memoryStorage() },
+      { storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } },
     ),
   )
   async update(
@@ -158,8 +157,8 @@ export class UserController {
         actorRoleId: request.user?.roleId ?? '',
       });
       return new CommonResponse('Update Successfully', HttpStatus.OK, result);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -173,7 +172,7 @@ export class UserController {
         { name: 'photo', maxCount: 1 },
         { name: 'file', maxCount: 1 },
       ],
-      { storage: multer.memoryStorage() },
+      { storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } },
     ),
   )
   async updatePhoto(
@@ -186,8 +185,8 @@ export class UserController {
       const photoFile = files?.photo?.[0] || files?.file?.[0];
       const result = await this.userService.updatePhoto(nik, body?.photo, body?.color, photoFile);
       return new CommonResponse('Photo updated successfully', HttpStatus.OK, result);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -198,8 +197,8 @@ export class UserController {
     try {
       await this.userService.resetPassword(nik);
       return new CommonResponse('Update Successfully', HttpStatus.OK, null);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
@@ -210,14 +209,15 @@ export class UserController {
     try {
       await this.userService.deleteUser(nik);
       return new CommonResponse('Delete User Successfully', HttpStatus.OK, null);
-    } catch ({ message }) {
-      return handleException(message as string);
+    } catch (error) {
+      return handleException(error);
     }
   }
 
   @Patch('change-password/:nik')
   @HttpCode(HttpStatus.OK)
   @UseGuards(AuthGuard, OwnerGuard)
+  @Own()
   async changePassword(
     @Param('nik') nik: string,
     @Body() data: ChangePasswordDto,
@@ -239,7 +239,7 @@ export class UserController {
 
       return new CommonResponse('Password changed successfully', HttpStatus.OK, null);
     } catch (e) {
-      return handleException((e as Error).message);
+      return handleException(e);
     }
   }
 }

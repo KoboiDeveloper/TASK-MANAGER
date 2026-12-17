@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsOptional, IsString, ValidateNested } from 'class-validator';
+import { IsNotEmpty, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 
 class PushKeysDto {
@@ -14,6 +14,7 @@ class PushKeysDto {
 export class SubscribePushDto {
   @IsString()
   @IsNotEmpty()
+  @MaxLength(2048)
   endpoint!: string;
 
   @ValidateNested()
@@ -28,5 +29,6 @@ export class SubscribePushDto {
 export class UnsubscribePushDto {
   @IsString()
   @IsNotEmpty()
+  @MaxLength(2048)
   endpoint!: string;
 }

@@ -46,9 +46,8 @@ export class AuthGuard implements CanActivate {
         secret: this.mustGetEnv('SECRET_KEY'),
         issuer: this.mustGetEnv('ISSUER_STAMP'),
       });
-      const tokenType = (request.user as any)?.type;
-      // refresh + ws tickets are not valid for HTTP API auth
-      if (tokenType === 'refresh' || tokenType === 'ws') {
+      const tokenType = (request.user as { type?: string })?.type;
+      if (tokenType !== 'access') {
         throw new UnauthorizedException('Invalid token type');
       }
     } catch (error) {
@@ -57,11 +56,12 @@ export class AuthGuard implements CanActivate {
     }
     const userInDb = await this.prismaService.dT_USER.findUnique({
       where: { nik: request.user.nik },
-      select: { statusActive: true, email: true, mustChangePassword: true },
+      select: { statusActive: true, email: true, mustChangePassword: true, roleId: true },
     });
     if (!userInDb?.statusActive) {
       throw new SuspendedUserException();
     }
+    request.user.roleId = userInDb.roleId;
 
     const needsSetup = !userInDb.email?.trim() || userInDb.mustChangePassword;
     if (needsSetup && !this.isSetupAllowed(request)) {

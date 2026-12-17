@@ -1,7 +1,9 @@
 import * as crypto from 'crypto';
+import { unlink } from 'fs/promises';
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
@@ -365,11 +367,10 @@ export class ProjectService {
 
     await this.ensureProjectExists(pid);
 
-    let viewId = id_dt_view
-      ? (await this.resolveViewId(id_dt_view, pid)) || this.normalizeGuid(id_dt_view)
-      : null;
-
-    if (!viewId) {
+    let viewId: string | null = null;
+    if (id_dt_view?.trim()) {
+      viewId = await this.ensureViewInProject(pid, id_dt_view);
+    } else {
       const defaultView = await this.prismaService.dT_VIEWS.findFirst({
         where: { projectId: pid },
         select: { id: true },
@@ -378,6 +379,7 @@ export class ProjectService {
     }
 
     const sid = section && section !== 'unlocated' ? this.normalizeGuid(section) : null;
+    if (sid) await this.ensureSectionExists(pid, sid);
 
     // Cari task dengan rank paling BESAR (paling bawah)
     const last = await this.prismaService.dT_TASK.findFirst({
@@ -576,7 +578,7 @@ export class ProjectService {
     }
 
     if (dto.customFields !== undefined) {
-      patch.customFields = dto.customFields;
+      patch.customFields = this.customFieldsWithoutCover(dto.customFields);
     }
 
     const hasScalarUpdate = Object.keys(patch).length > 0;
@@ -588,17 +590,35 @@ export class ProjectService {
 
     let newlyAssignedNiks: string[] = [];
     let removedAssignedNiks: string[] = [];
+    const nextNikSet = new Set<string>();
     if (assigneesProvided) {
       const existingAssignees = await this.prismaService.dT_ASSIGNEE_TASK.findMany({
         where: { taskId: tid },
         select: { nik: true },
       });
       const existingNikSet = new Set(existingAssignees.map((a) => this.normalizeNik(a.nik)));
-      const nextNikSet = new Set(
-        (dto.assignees || []).map((a) => this.normalizeNik(a.nik)).filter(Boolean),
-      );
+      for (const assignee of dto.assignees || []) {
+        const assigneeNik = this.normalizeNik(assignee.nik);
+        if (assigneeNik) nextNikSet.add(assigneeNik);
+      }
       newlyAssignedNiks = [...nextNikSet].filter((n) => !existingNikSet.has(n));
       removedAssignedNiks = [...existingNikSet].filter((n) => !nextNikSet.has(n));
+      if (nextNikSet.size > 0) {
+        if (!exists.id_dt_project) {
+          throw new BadRequestException('Task tidak berada di project');
+        }
+        const members = await this.prismaService.dT_MEMBER_PROJECT.findMany({
+          where: { projectId: exists.id_dt_project },
+          select: { nik: true },
+        });
+        const memberNiks = new Set(members.map((member) => this.normalizeNik(member.nik)));
+        const outsiders = [...nextNikSet].filter((n) => !memberNiks.has(n));
+        if (outsiders.length > 0) {
+          throw new BadRequestException(
+            `User berikut bukan anggota project: ${outsiders.join(', ')}`,
+          );
+        }
+      }
     }
 
     // transaksi: update scalar + reset assignees bila dikirim
@@ -613,11 +633,11 @@ export class ProjectService {
 
       if (assigneesProvided) {
         await tx.dT_ASSIGNEE_TASK.deleteMany({ where: { taskId: tid } });
-        if (dto.assignees && dto.assignees.length > 0) {
+        if (nextNikSet.size > 0) {
           await tx.dT_ASSIGNEE_TASK.createMany({
-            data: dto.assignees.map((a) => ({
+            data: [...nextNikSet].map((assigneeNik) => ({
               taskId: tid,
-              nik: a.nik,
+              nik: assigneeNik,
             })),
           });
         }
@@ -929,6 +949,13 @@ export class ProjectService {
     return {};
   }
 
+  private customFieldsWithoutCover(raw: string): string {
+    const parsed = this.parseTaskCustomFields(raw);
+    delete parsed.coverPath;
+    delete parsed.coverUrl;
+    return JSON.stringify(parsed);
+  }
+
   async setTaskCover(
     taskId: string,
     file: Express.Multer.File,
@@ -1057,7 +1084,7 @@ export class ProjectService {
       data: { customFields },
     });
 
-    if (oldPath) {
+    if (oldPath && !/^https?:/i.test(oldPath) && oldPath.includes(`tasks/${tid}/`)) {
       try {
         await this.storageService.deleteFile(oldPath);
       } catch {
@@ -1877,6 +1904,13 @@ export class ProjectService {
     dto: SyncSubTaskAssigneeRequest,
   ): Promise<string> {
     const tid = (await this.resolveTaskId(taskId)) || taskId;
+    const sub = await this.prismaService.dT_SUB_TASK.findUnique({
+      where: { id: subTaskId },
+      select: { id_dt_task: true },
+    });
+    if (!sub || sub.id_dt_task !== tid) {
+      throw new BadRequestException('Subtask bukan bagian dari task ini');
+    }
     const normalizeNik = (v: string | number | null | undefined): string =>
       v == null ? '' : String(v).trim();
 
@@ -2062,9 +2096,12 @@ export class ProjectService {
       if (targetTid !== tid) {
         const targetTask = await this.prismaService.dT_TASK.findUnique({
           where: { id: targetTid },
-          select: { id: true },
+          select: { id: true, id_dt_project: true },
         });
         if (!targetTask) throw new NotFoundException(`Target task ${targetTid} not found`);
+        if (targetTask.id_dt_project !== subtask.task?.id_dt_project) {
+          throw new ForbiddenException('Subtask tidak bisa dipindah ke proyek lain');
+        }
       }
     }
 
@@ -2785,9 +2822,11 @@ export class ProjectService {
   }
 
   async updateSection(
+    projectId: string,
     sectionId: string,
     payload: { name?: string; category?: string } | string,
   ): Promise<DT_SECTION> {
+    const pid = (await this.resolveProjectId(projectId)) || projectId;
     const data: any = {};
     if (typeof payload === 'string') {
       data.name = payload;
@@ -2795,8 +2834,13 @@ export class ProjectService {
       if (payload.name !== undefined) data.name = payload.name;
       if (payload.category !== undefined) data.category = payload.category;
     }
+    const existing = await this.prismaService.dT_SECTION.findFirst({
+      where: { id: sectionId, id_dt_project: pid },
+      select: { id: true },
+    });
+    if (!existing) throw new NotFoundException('Section not found');
     const updated = await this.prismaService.dT_SECTION.update({
-      where: { id: sectionId },
+      where: { id: existing.id },
       data,
     });
 
@@ -3767,6 +3811,18 @@ export class ProjectService {
     return section;
   }
 
+  private async ensureViewInProject(projectId: string, viewId: string): Promise<string> {
+    const pid = this.normalizeGuid(projectId) || projectId;
+    const resolved = (await this.resolveViewId(viewId, pid)) || this.normalizeGuid(viewId);
+    if (!resolved) throw new NotFoundException('View tidak ada di proyek ini');
+    const view = await this.prismaService.dT_VIEWS.findFirst({
+      where: { id: resolved, projectId: pid },
+      select: { id: true },
+    });
+    if (!view) throw new NotFoundException('View tidak ada di proyek ini');
+    return view.id;
+  }
+
   private isUniqueConstraintError(err: unknown): boolean {
     return Boolean(
       typeof err === 'object' &&
@@ -4308,6 +4364,7 @@ export class ProjectService {
     nik: string,
     opts: { title: string; description?: string; viewId?: string; notes?: string[] },
   ): Promise<ProjectGalleryItem> {
+    try {
     const pid = (await this.resolveProjectId(projectId)) || this.normalizeGuid(projectId);
     if (!pid) throw new BadRequestException('Invalid projectId');
     await this.ensureProjectExists(pid);
@@ -4319,32 +4376,43 @@ export class ProjectService {
 
     let resolvedViewId: string | null = null;
     if (opts.viewId?.trim()) {
-      resolvedViewId =
-        (await this.resolveViewId(opts.viewId, pid)) || this.normalizeGuid(opts.viewId) || null;
+      resolvedViewId = await this.ensureViewInProject(pid, opts.viewId);
     }
 
-    const uploaded = await Promise.all(
-      files.map(async (file, index) => {
-        const originalName = (file.originalname || 'file').slice(0, 255);
-        const safeKeyName = originalName.replace(/[^\w.\-()+ ]+/g, '_').slice(0, 80);
-        const key = `gallery/${pid}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeKeyName}`;
-        const result = await this.storageService.uploadFile(
-          key,
-          file.buffer,
-          file.mimetype || 'application/octet-stream',
-        );
-        const noteRaw = opts.notes?.[index]?.trim() || '';
-        return {
-          url: result.url,
-          dropboxPath: result.path,
-          filename: originalName,
-          mimeType: (file.mimetype || 'application/octet-stream').slice(0, 120),
-          bytes: file.size,
-          sortOrder: index,
-          note: noteRaw ? noteRaw.slice(0, 500) : null,
-        };
-      }),
-    );
+    const uploaded: {
+      url: string;
+      dropboxPath: string;
+      filename: string;
+      mimeType: string;
+      bytes: number;
+      sortOrder: number;
+      note: string | null;
+    }[] = [];
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index];
+      const originalName = (file.originalname || 'file').slice(0, 255);
+      const safeKeyName = originalName.replace(/[^\w.\-()+ ]+/g, '_').slice(0, 80);
+      const key = `gallery/${pid}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeKeyName}`;
+      const mime = file.mimetype || 'application/octet-stream';
+      const result = file.path
+        ? await this.storageService.uploadLocalFileWithShareOptions(
+            key,
+            file.path,
+            file.size,
+            mime,
+          )
+        : await this.storageService.uploadFile(key, file.buffer, mime);
+      const noteRaw = opts.notes?.[index]?.trim() || '';
+      uploaded.push({
+        url: result.url,
+        dropboxPath: result.path,
+        filename: originalName,
+        mimeType: mime.slice(0, 120),
+        bytes: file.size,
+        sortOrder: index,
+        note: noteRaw ? noteRaw.slice(0, 500) : null,
+      });
+    }
 
     const item = await this.prismaService.dT_PROJECT_GALLERY_ITEM.create({
       data: {
@@ -4403,6 +4471,14 @@ export class ProjectService {
       commentCount: item._count.comments,
       files: item.files.map((f) => this.mapGalleryFile(f, projectId)),
     };
+    } finally {
+      await Promise.all(
+        (files ?? []).map(async (file) => {
+          if (!file?.path) return;
+          await unlink(file.path).catch(() => undefined);
+        }),
+      );
+    }
   }
 
   async updateProjectGalleryItem(

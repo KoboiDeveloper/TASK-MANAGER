@@ -5,7 +5,7 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { createHash, randomUUID } from 'crypto';
+import { createHash, randomInt, randomUUID } from 'crypto';
 import { CloudPrismaService } from '../prisma/prisma.service';
 import { comparePassword, encodePassword } from '../utils/bcrypt';
 import { LoginRequest } from './dto/request/loginRequest';
@@ -38,6 +38,7 @@ export interface RefreshTokenPayload {
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+  private readonly otpFailures = new Map<string, number>();
 
   constructor(
     private prisma: CloudPrismaService,
@@ -45,20 +46,25 @@ export class AuthService {
     private configService: ConfigService,
   ) {}
 
+  private mustGetEnv(key: string): string {
+    const value = this.configService.get<string>(key);
+    if (!value) throw new Error(`Missing ENV variable: ${key}`);
+    return value;
+  }
+
   private getAccessSecret(): string {
-    return this.configService.get<string>('CLOUD_SECRET_KEY') || this.configService.get<string>('SECRET_KEY') || 'CLOUDSTORAGE_SECRET';
+    return this.mustGetEnv('CLOUD_SECRET_KEY');
   }
 
   private getRefreshSecret(): string {
     return (
       this.configService.get<string>('CLOUD_REFRESH_SECRET_KEY') ||
-      this.configService.get<string>('REFRESH_SECRET_KEY') ||
       `${this.getAccessSecret()}_refresh`
     );
   }
 
   private getIssuer(): string {
-    return this.configService.get<string>('CLOUD_ISSUER_STAMP') || this.configService.get<string>('ISSUER_STAMP') || 'CloudStorageAMS';
+    return this.mustGetEnv('CLOUD_ISSUER_STAMP');
   }
 
   private getAccessExpiresIn(): string {
@@ -163,16 +169,13 @@ export class AuthService {
 
   async validateUser(data: LoginRequest, userAgent?: string): Promise<LoginResponse> {
     const user = await this.prisma.dT_USER.findUnique({ where: { nik: data.nik } });
-    if (!user) {
-      throw new UnauthorizedException('Bad credentials');
-    }
-    if (!user.emailVerified) {
-      throw new UnauthorizedException('EMAIL_NOT_VERIFIED');
-    }
-    if (!(await comparePassword(data.password, user.password))) {
+    if (!user || !(await comparePassword(data.password, user.password))) {
       throw new UnauthorizedException('Bad credentials');
     }
     if (!user.statusActive) throw new SuspendedUserException();
+    if (!user.emailVerified) {
+      throw new UnauthorizedException('EMAIL_NOT_VERIFIED');
+    }
     return this.generateTokens(
       {
         nik: user.nik,
@@ -238,20 +241,59 @@ export class AuthService {
     if (!user) throw new UnauthorizedException('User not found');
     if (!user.statusActive) throw new SuspendedUserException();
 
-    await this.prisma.lOG_REFRESH_TOKEN.update({
-      where: { id: tokenRecord.id },
-      data: { isRevoked: true },
+    const newJti = randomUUID();
+    const newExpiresAt = new Date(Date.now() + this.getRefreshExpiresInMs());
+    const claimed = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.lOG_REFRESH_TOKEN.updateMany({
+        where: { id: tokenRecord.id, isRevoked: false },
+        data: { isRevoked: true },
+      });
+      if (updated.count !== 1) return false;
+      await tx.lOG_REFRESH_TOKEN.create({
+        data: {
+          id: newJti,
+          nik: user.nik,
+          family: tokenRecord.family,
+          isRevoked: false,
+          expiresAt: newExpiresAt,
+          userAgent: tokenRecord.userAgent,
+          deviceHash: tokenRecord.deviceHash,
+        },
+      });
+      return true;
     });
+    if (!claimed) {
+      throw new UnauthorizedException('Refresh token reuse detected');
+    }
 
-    return this.generateTokens(
-      {
-        nik: user.nik,
-        nama: user.nama,
-        roleId: user.roleId,
-        mustChangePassword: !!user.mustChangePassword,
-      },
-      tokenRecord.family,
-    );
+    const mustChange = !!user.mustChangePassword;
+    const accessPayload: JwtPayload = {
+      nik: user.nik,
+      nama: user.nama,
+      roleId: user.roleId,
+      type: 'access',
+      mustChangePassword: mustChange,
+    };
+    const refreshPayload: RefreshTokenPayload = {
+      nik: user.nik,
+      roleId: user.roleId,
+      jti: newJti,
+      family: tokenRecord.family,
+      type: 'refresh',
+    };
+    const [token, nextRefreshToken] = await Promise.all([
+      this.jwtService.signAsync(accessPayload, {
+        secret: this.getAccessSecret(),
+        expiresIn: this.getAccessExpiresIn() as any,
+        issuer: this.getIssuer(),
+      }),
+      this.jwtService.signAsync(refreshPayload, {
+        secret: this.getRefreshSecret(),
+        expiresIn: this.getRefreshExpiresIn() as any,
+        issuer: this.getIssuer(),
+      }),
+    ]);
+    return { token, refreshToken: nextRefreshToken, mustChangePassword: mustChange };
   }
 
   async revokeAllRefreshTokens(nik: string): Promise<void> {
@@ -301,16 +343,18 @@ export class AuthService {
   }
 
   async sendForgotPassword({ nik, from }: ForgotPasswordRequest): Promise<string> {
+    const generic =
+      from === 'first'
+        ? 'Kode verifikasi email telah dikirim ke email Anda'
+        : 'Kode reset password telah dikirim ke email Anda';
     const user = await this.prisma.dT_USER.findUnique({ where: { nik } });
-    if (!user) throw new NotFoundException('User tidak ditemukan');
-    if (!user.email?.trim()) {
-      throw new BadRequestException(
-        'Email belum terdaftar untuk akun ini. Hubungi admin Cloud Storage.',
-      );
-    }
-    if (!user.statusActive) throw new SuspendedUserException();
+    if (!user?.email?.trim() || !user.statusActive) return generic;
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    await this.prisma.lOG_FORGOT_PASSWORD.updateMany({
+      where: { nik: user.nik, used: false },
+      data: { used: true },
+    });
+    const otp = await this.createUniqueOtp();
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
 
     const token = await this.jwtService.signAsync(
@@ -327,16 +371,16 @@ export class AuthService {
     });
 
     await sendCloudResetPasswordEmail(user.email, token, otp, user.nama, from);
-    return from === 'first'
-      ? 'Kode verifikasi email telah dikirim ke email Anda'
-      : 'Kode reset password telah dikirim ke email Anda';
+    return generic;
   }
 
   async verifyOtp(otp: string): Promise<{ nik: string; valid: boolean }> {
     const row = await this.prisma.lOG_FORGOT_PASSWORD.findUnique({ where: { otp } });
     if (!row || row.used || new Date() > new Date(row.expiresAt)) {
+      if (row && !row.used) await this.noteOtpFailure(otp);
       throw new BadRequestException('OTP tidak valid atau sudah kedaluwarsa');
     }
+    this.otpFailures.delete(otp);
     return { nik: row.nik, valid: true };
   }
 
@@ -349,23 +393,29 @@ export class AuthService {
     const { otp, newPassword, issueHandoff, autoLogin } = data;
     const row = await this.prisma.lOG_FORGOT_PASSWORD.findUnique({ where: { otp } });
     if (!row || row.used || new Date() > new Date(row.expiresAt)) {
+      if (row && !row.used) await this.noteOtpFailure(otp);
       throw new BadRequestException('OTP tidak valid atau sudah kedaluwarsa');
     }
+    this.otpFailures.delete(otp);
 
     const user = await this.prisma.dT_USER.findUnique({ where: { nik: row.nik } });
     if (!user) throw new NotFoundException('User tidak ditemukan');
+    if (!user.statusActive) throw new SuspendedUserException();
 
     const password = encodePassword(newPassword);
-    await this.prisma.$transaction([
-      this.prisma.dT_USER.update({
+    const claimed = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.lOG_FORGOT_PASSWORD.updateMany({
+        where: { otp, used: false, expiresAt: { gt: new Date() } },
+        data: { used: true },
+      });
+      if (updated.count !== 1) return false;
+      await tx.dT_USER.update({
         where: { nik: row.nik },
         data: { password, mustChangePassword: false, emailVerified: true },
-      }),
-      this.prisma.lOG_FORGOT_PASSWORD.update({
-        where: { otp },
-        data: { used: true },
-      }),
-    ]);
+      });
+      return true;
+    });
+    if (!claimed) throw new BadRequestException('OTP tidak valid atau sudah kedaluwarsa');
     await this.revokeAllRefreshTokens(row.nik);
 
     const result: {
@@ -474,10 +524,19 @@ export class AuthService {
       throw new UnauthorizedException('Handoff token sudah dipakai atau kedaluwarsa');
     }
 
-    await this.prisma.lOG_REFRESH_TOKEN.update({
-      where: { id: record.id },
+    const claimed = await this.prisma.lOG_REFRESH_TOKEN.updateMany({
+      where: {
+        id: record.id,
+        isRevoked: false,
+        userAgent: 'handoff',
+        nik: payload.nik,
+        expiresAt: { gt: new Date() },
+      },
       data: { isRevoked: true },
     });
+    if (claimed.count !== 1) {
+      throw new UnauthorizedException('Handoff token sudah dipakai atau kedaluwarsa');
+    }
 
     const user = await this.prisma.dT_USER.findUnique({ where: { nik: payload.nik } });
     if (!user || !user.statusActive) throw new UnauthorizedException('User tidak valid');
@@ -495,30 +554,45 @@ export class AuthService {
   }
 
   async revokeToken(refreshToken: string): Promise<void> {
+    let payload: RefreshTokenPayload;
     try {
-      const payload = await this.jwtService.verifyAsync<RefreshTokenPayload>(refreshToken, {
+      payload = await this.jwtService.verifyAsync<RefreshTokenPayload>(refreshToken, {
         secret: this.getRefreshSecret(),
         issuer: this.getIssuer(),
+        ignoreExpiration: true,
       });
-      if (payload?.family) {
-        await this.prisma.lOG_REFRESH_TOKEN.updateMany({
-          where: { family: payload.family },
-          data: { isRevoked: true },
-        });
-      }
     } catch {
-      try {
-        const decoded = this.jwtService.decode(refreshToken) as RefreshTokenPayload | null;
-        if (decoded?.family) {
-          await this.prisma.lOG_REFRESH_TOKEN.updateMany({
-            where: { family: decoded.family },
-            data: { isRevoked: true },
-          });
-        }
-      } catch {
-        // ignore
-      }
+      return;
     }
+    const family = payload?.family;
+    if (payload?.type !== 'refresh' || typeof family !== 'string' || !family || family.length > 64) {
+      return;
+    }
+    await this.prisma.lOG_REFRESH_TOKEN.updateMany({
+      where: { family },
+      data: { isRevoked: true },
+    });
+  }
+
+  private async noteOtpFailure(otp: string): Promise<void> {
+    const n = (this.otpFailures.get(otp) ?? 0) + 1;
+    if (n < 5) {
+      this.otpFailures.set(otp, n);
+      return;
+    }
+    this.otpFailures.delete(otp);
+    await this.prisma.lOG_FORGOT_PASSWORD
+      .update({ where: { otp }, data: { used: true } })
+      .catch(() => undefined);
+  }
+
+  private async createUniqueOtp(): Promise<string> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const otp = randomInt(100000, 1000000).toString();
+      const existing = await this.prisma.lOG_FORGOT_PASSWORD.findUnique({ where: { otp } });
+      if (!existing) return otp;
+    }
+    throw new BadRequestException('Gagal membuat OTP');
   }
 
   async userInfo(nik: string): Promise<GetInfoUserResponse> {
@@ -560,7 +634,7 @@ export class AuthService {
         secret: this.getAccessSecret(),
         issuer: this.getIssuer(),
       });
-      if (payload.type === 'refresh' || payload.type === 'ws') {
+      if (payload.type !== 'access') {
         return { connected: false };
       }
       const userInDb = await this.prisma.dT_USER.findUnique({
