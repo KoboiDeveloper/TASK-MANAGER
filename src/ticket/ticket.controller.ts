@@ -45,7 +45,7 @@ export class TicketController {
   ) {}
 
   @UseGuards(AuthGuard, RolesGuard)
-  @Roles('SUPER')
+  @Roles('SUPER', 'ADMIN')
   @Get()
   async getTickets(
     @Query('limit') limit?: string,
@@ -296,7 +296,7 @@ export class TicketController {
   }
 
   @UseGuards(AuthGuard, RolesGuard)
-  @Roles('SUPER')
+  @Roles('SUPER', 'ADMIN')
   @Post('reassign-ticket')
   async reassaignTicket(@Body() body: { ticketId: string; nik: string }) {
     try {
