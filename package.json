@@ -5,6 +5,9 @@
   "author": "",
   "private": true,
   "license": "UNLICENSED",
+  "engines": {
+    "node": ">=26.15.1"
+  },
   "scripts": {
     "seed": "ts-node prisma/seed.ts",
     "postinstall": "prisma generate && prisma generate --schema=prisma-cloud/schema.prisma",
