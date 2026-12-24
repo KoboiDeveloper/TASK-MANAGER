@@ -337,7 +337,7 @@ export class TicketService {
   }
 
   async getTickets(): Promise<TicketListResponseDto[]> {
-    return await this.prismaService.dT_TICKET.findMany({
+    const tickets = await this.prismaService.dT_TICKET.findMany({
       orderBy: { createdAt: 'desc' },
       take: 50,
       select: {
@@ -366,6 +366,7 @@ export class TicketService {
         },
       },
     });
+    return this.attachStoreStatus(tickets);
   }
 
   async getTicketsPaginated(
@@ -528,7 +529,7 @@ export class TicketService {
   }
 
   async getTicketByStoreId(idStore: string): Promise<TicketListResponseDto[]> {
-    return this.prismaService.dT_TICKET.findMany({
+    const tickets = await this.prismaService.dT_TICKET.findMany({
       where: { idStore },
       orderBy: { createdAt: 'desc' },
       take: 50,
@@ -558,6 +559,7 @@ export class TicketService {
         },
       },
     });
+    return this.attachStoreStatus(tickets);
   }
 
   async getTicketByNik(handlerNik: string): Promise<TicketListResponseDto[]> {
