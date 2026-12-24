@@ -75,6 +75,40 @@ export class PosSqlService implements OnModuleDestroy {
     return Object.values(sets) as Record<string, unknown>[][];
   }
 
+  async getStoreStatuses(
+    storeIds: string[],
+  ): Promise<Map<string, { isOnline: boolean; appVersion: string | null }>> {
+    const unique = Array.from(new Set(storeIds.map((s) => s.trim()).filter(Boolean)));
+    const map = new Map<string, { isOnline: boolean; appVersion: string | null }>();
+    if (unique.length === 0) return map;
+    const pool = await this.getPool();
+    const request = pool.request();
+    const placeholders = unique.map((id, i) => {
+      request.input(`s${i}`, sql.VarChar(20), id);
+      return `@s${i}`;
+    });
+    const result = await request.query(`
+      SELECT
+        LTRIM(RTRIM(Store_ID)) AS Store_ID,
+        MAX(CASE WHEN Last_Heartbeat >= DATEADD(MINUTE, -5, GETDATE()) THEN 1 ELSE 0 END) AS Is_Online,
+        MAX(App_Version) AS App_Version
+      FROM dbo.DT_POS_CLIENT WITH (NOLOCK)
+      WHERE Is_Active = 1
+        AND Lifecycle_Status = 'ACTIVE'
+        AND Store_ID IN (${placeholders.join(', ')})
+      GROUP BY LTRIM(RTRIM(Store_ID))
+    `);
+    for (const row of result.recordset as Record<string, unknown>[]) {
+      const storeId = String(row.Store_ID ?? '').trim();
+      if (!storeId) continue;
+      map.set(storeId, {
+        isOnline: row.Is_Online === 1 || row.Is_Online === true,
+        appVersion: row.App_Version ? String(row.App_Version).trim() : null,
+      });
+    }
+    return map;
+  }
+
   private async getPool(): Promise<sql.ConnectionPool> {
     if (this.pool?.connected) return this.pool;
     const raw = process.env.DATABASE_URL;

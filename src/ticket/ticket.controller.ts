@@ -25,7 +25,7 @@ import { RolesGuard } from '../security/roles.guard';
 import { Roles } from '../security/roles.decorator';
 import { DT_USER } from '@prisma/client';
 import { RequestRepairTransactionDto } from './dto/request/requestTicketCommand';
-import { CancelCorrectionDto, CreateCorrectionDto, TicketNoDto } from './dto/request/requestCorrection.dto';
+import { CancelCorrectionDto, CreateCorrectionDto } from './dto/request/requestCorrection.dto';
 import { TicketCorrectionService } from './ticket-correction.service';
 import multer from 'multer';
 import { UserTicketSummaryDto } from './dto/response/responseTIcket.dto';
@@ -150,19 +150,6 @@ export class TicketController {
     const user = request['user'] as DT_USER;
     try {
       const data = await this.correctionService.cancel(body.ticketNo, user.nik, body.reason);
-      return new CommonResponse(data.message, HttpStatus.OK, data);
-    } catch (e) {
-      return handleException(e);
-    }
-  }
-
-  @UseGuards(AuthGuard, RolesGuard)
-  @Roles('SUPER', 'ADMIN')
-  @Post('correction/force')
-  async forceCorrection(@Body() body: TicketNoDto, @Req() request: Request) {
-    const user = request['user'] as DT_USER;
-    try {
-      const data = await this.correctionService.forceServerOnly(body.ticketNo, user.nik);
       return new CommonResponse(data.message, HttpStatus.OK, data);
     } catch (e) {
       return handleException(e);

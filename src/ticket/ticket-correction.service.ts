@@ -107,6 +107,14 @@ export class TicketCorrectionService {
     if (!oldPay) {
       throw new BadRequestException('Tipe bayar lama wajib diisi.');
     }
+    let targetClientId = dto.targetClientId?.trim() || null;
+    if (!targetClientId) {
+      const validateSets = await this.pos.procedure('dbo.SP_TICKET_VALIDATE_TRX', [
+        { name: 'Store_ID', type: sql.VarChar(20), value: ticket.idStore },
+        { name: 'Bill_Code', type: sql.VarChar(32), value: ticket.billCode.trim() },
+      ]);
+      targetClientId = text(validateSets[0]?.[0]?.Client_ID) || null;
+    }
     const sets = await this.pos.procedure('dbo.SP_TICKET_CREATE_CORRECTION', [
       { name: 'Ticket_No', type: sql.VarChar(50), value: ticket.id },
       { name: 'Store_ID', type: sql.VarChar(20), value: ticket.idStore },
@@ -120,7 +128,7 @@ export class TicketCorrectionService {
       {
         name: 'Target_Client_ID',
         type: sql.VarChar(20),
-        value: dto.targetClientId?.trim() || null,
+        value: targetClientId,
       },
       { name: 'Notes', type: sql.VarChar(300), value: null },
     ]);
@@ -134,15 +142,6 @@ export class TicketCorrectionService {
       { name: 'Reason', type: sql.VarChar(300), value: reason?.trim() || null },
     ]);
     return this.readAction(sets[0]?.[0], 'SP batal koreksi tidak mengembalikan hasil.');
-  }
-
-  async forceServerOnly(ticketNo: string, executedBy: string) {
-    const sets = await this.pos.procedure('dbo.SP_TICKET_FORCE_SERVER_ONLY', [
-      { name: 'Ticket_No', type: sql.VarChar(50), value: ticketNo.trim() },
-      { name: 'Executed_By', type: sql.VarChar(50), value: executedBy.trim() },
-      { name: 'Run_Reclosing_Finance', type: sql.Bit(), value: true },
-    ]);
-    return this.readAction(sets[0]?.[0], 'SP force server only tidak mengembalikan hasil.');
   }
 
   private async requireTicket(ticketNo: string) {

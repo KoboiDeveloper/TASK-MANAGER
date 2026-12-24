@@ -40,6 +40,10 @@ export class TicketListResponseDto {
   reason: string | null;
 
   images: ImageDto[];
+
+  storeOnline?: boolean;
+
+  storeAppVersion?: string | null;
 }
 
 export type UserTicketSummaryDto = {

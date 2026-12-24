@@ -11,6 +11,7 @@ import { TicketListResponseDto, UserTicketSummaryDto } from './dto/response/resp
 import { UserService } from '../user/user.service';
 import { DropboxStorageService } from '../storage/dropbox.storage.service';
 import { PushService } from '../notifications/push.service';
+import { PosSqlService } from './pos-sql.service';
 
 @Injectable()
 export class TicketService {
@@ -20,7 +21,28 @@ export class TicketService {
     private readonly userService: UserService,
     private readonly storageService: DropboxStorageService,
     private readonly pushService: PushService,
+    private readonly posSqlService: PosSqlService,
   ) {}
+
+  private async attachStoreStatus<T extends { idStore: string }>(
+    tickets: T[],
+  ): Promise<Array<T & { storeOnline?: boolean; storeAppVersion?: string | null }>> {
+    if (!tickets.length) return tickets;
+    try {
+      const statusMap = await this.posSqlService.getStoreStatuses(tickets.map((t) => t.idStore));
+      return tickets.map((t) => {
+        const st = statusMap.get((t.idStore ?? '').trim());
+        return {
+          ...t,
+          storeOnline: st?.isOnline ?? false,
+          storeAppVersion: st?.appVersion ?? null,
+        };
+      });
+    } catch (err) {
+      this.logger.warn(`Failed to fetch store heartbeat status: ${normalizeErrMsg(err)}`);
+      return tickets;
+    }
+  }
 
   private pushTicketToHandler(
     handlerNik: string,
@@ -421,7 +443,7 @@ export class TicketService {
     ]);
 
     return {
-      data: tickets,
+      data: await this.attachStoreStatus(tickets),
       total,
       hasMore: skip + tickets.length < total,
     };
@@ -524,7 +546,7 @@ export class TicketService {
   }
 
   async getTicketByNik(handlerNik: string): Promise<TicketListResponseDto[]> {
-    return this.prismaService.dT_TICKET.findMany({
+    const tickets = await this.prismaService.dT_TICKET.findMany({
       where: { handlerNik },
       orderBy: { createdAt: 'desc' },
       take: 50,
@@ -554,6 +576,7 @@ export class TicketService {
         },
       },
     });
+    return this.attachStoreStatus(tickets);
   }
 
   async repairtPayment(data: RequestRepairTransactionDto): Promise<string> {
