@@ -109,6 +109,102 @@ export class PosSqlService implements OnModuleDestroy {
     return map;
   }
 
+  async getCorrectionStatuses(
+    ticketNos: string[],
+  ): Promise<Map<string, { status: string; error: string | null }>> {
+    const unique = Array.from(new Set(ticketNos.map((s) => s.trim()).filter(Boolean)));
+    const map = new Map<string, { status: string; error: string | null }>();
+    if (unique.length === 0) return map;
+    const pool = await this.getPool();
+    const request = pool.request();
+    const placeholders = unique.map((id, i) => {
+      request.input(`t${i}`, sql.VarChar(50), id);
+      return `@t${i}`;
+    });
+    const result = await request.query(`
+      SELECT
+        LTRIM(RTRIM(Ticket_No)) AS Ticket_No,
+        LTRIM(RTRIM([Status])) AS [Status],
+        Last_Error
+      FROM dbo.TR_TRX_CORRECTION_QUEUE WITH (NOLOCK)
+      WHERE Ticket_No IN (${placeholders.join(', ')})
+    `);
+    for (const row of result.recordset as Record<string, unknown>[]) {
+      const ticketNo = String(row.Ticket_No ?? '').trim();
+      if (!ticketNo) continue;
+      map.set(ticketNo, {
+        status: String(row.Status ?? '').trim(),
+        error: row.Last_Error ? String(row.Last_Error).trim() : null,
+      });
+    }
+    return map;
+  }
+
+  async requeueCorrection(input: {
+    ticketNo: string;
+    storeId: string;
+    billCode: string;
+    oldTipeBayar: string;
+    newTipeBayar: string;
+    oldOrderOnline: string | null;
+    newOrderOnline: string | null;
+    oldCod: string | null;
+    newCod: string | null;
+    trxDate: Date | null;
+    targetClientId: string;
+    approvedBy: string;
+  }): Promise<{ correctionId: string; status: string; targetClientId: string } | null> {
+    const pool = await this.getPool();
+    const req = pool.request();
+    req.input('Ticket_No', sql.VarChar(50), input.ticketNo);
+    req.input('Store_ID', sql.VarChar(20), input.storeId);
+    req.input('ID_TR_SALES_HEADER', sql.VarChar(32), input.billCode);
+    req.input('Old_Tipe_Bayar', sql.VarChar(50), input.oldTipeBayar);
+    req.input('New_Tipe_Bayar', sql.VarChar(50), input.newTipeBayar);
+    req.input('Old_Order_Online', sql.VarChar(1), input.oldOrderOnline);
+    req.input('New_Order_Online', sql.VarChar(1), input.newOrderOnline);
+    req.input('Old_COD', sql.VarChar(1), input.oldCod);
+    req.input('New_COD', sql.VarChar(1), input.newCod);
+    req.input('Trx_Date', sql.Date(), input.trxDate);
+    req.input('Target_Client_ID', sql.VarChar(20), input.targetClientId);
+    req.input('Approved_By', sql.VarChar(50), input.approvedBy);
+
+    const result = await req.query(`
+      UPDATE dbo.TR_TRX_CORRECTION_QUEUE
+      SET Store_ID = @Store_ID,
+          ID_TR_SALES_HEADER = @ID_TR_SALES_HEADER,
+          Old_Tipe_Bayar = @Old_Tipe_Bayar,
+          New_Tipe_Bayar = @New_Tipe_Bayar,
+          Old_Order_Online = @Old_Order_Online,
+          New_Order_Online = @New_Order_Online,
+          Old_COD = @Old_COD,
+          New_COD = @New_COD,
+          Trx_Date = @Trx_Date,
+          Target_Client_ID = @Target_Client_ID,
+          [Status] = 'PENDING',
+          Server_Sync_Mode = NULL,
+          Reclosing_Executed_At = NULL,
+          Applied_Client_Guid = NULL,
+          Applied_Client_ID = NULL,
+          Approved_By = @Approved_By,
+          Last_Error = NULL,
+          Created_At = GETDATE(),
+          Local_Applied_At = NULL,
+          Server_Synced_At = NULL,
+          Completed_At = NULL
+      OUTPUT INSERTED.Correction_ID, INSERTED.[Status], INSERTED.Target_Client_ID
+      WHERE Ticket_No = @Ticket_No
+        AND UPPER([Status]) NOT IN ('PENDING', 'COMPLETED', 'COMPLETED_SERVER_ONLY')
+    `);
+    const row = result.recordset?.[0] as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      correctionId: String(row.Correction_ID ?? '').trim(),
+      status: String(row.Status ?? 'PENDING').trim(),
+      targetClientId: String(row.Target_Client_ID ?? input.targetClientId).trim(),
+    };
+  }
+
   private async getPool(): Promise<sql.ConnectionPool> {
     if (this.pool?.connected) return this.pool;
     const raw = process.env.DATABASE_URL;

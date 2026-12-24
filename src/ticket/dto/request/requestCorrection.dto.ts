@@ -5,6 +5,10 @@ export class CreateCorrectionDto {
   @IsNotEmpty()
   ticketNo: string;
 
+  @IsOptional()
+  @IsString()
+  billCode?: string;
+
   @IsString()
   @IsNotEmpty()
   oldTipeBayar: string;

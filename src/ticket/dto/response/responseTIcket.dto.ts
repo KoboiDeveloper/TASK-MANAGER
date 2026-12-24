@@ -44,6 +44,10 @@ export class TicketListResponseDto {
   storeOnline?: boolean;
 
   storeAppVersion?: string | null;
+
+  correctionStatus?: string | null;
+
+  correctionError?: string | null;
 }
 
 export type UserTicketSummaryDto = {

@@ -107,10 +107,13 @@ export class TicketController {
   @UseGuards(AuthGuard, RolesGuard)
   @Roles('SUPER', 'ADMIN')
   @Get('correction/precheck')
-  async precheckCorrection(@Query('ticketNo') ticketNo?: string) {
+  async precheckCorrection(
+    @Query('ticketNo') ticketNo?: string,
+    @Query('billCode') billCode?: string,
+  ) {
     try {
       if (!ticketNo?.trim()) throw new BadRequestException('ticketNo wajib');
-      const data = await this.correctionService.precheck(ticketNo);
+      const data = await this.correctionService.precheck(ticketNo, billCode);
       return new CommonResponse('Precheck koreksi', HttpStatus.OK, data);
     } catch (e) {
       return handleException(e);

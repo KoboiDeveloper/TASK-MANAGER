@@ -34,11 +34,11 @@ export class TicketCorrectionService {
     private readonly pos: PosSqlService,
   ) {}
 
-  async precheck(ticketNo: string) {
+  async precheck(ticketNo: string, billCode?: string) {
     const ticket = await this.requireTicket(ticketNo);
     const sets = await this.pos.procedure('dbo.SP_TICKET_VALIDATE_TRX', [
       { name: 'Store_ID', type: sql.VarChar(20), value: ticket.idStore },
-      { name: 'Bill_Code', type: sql.VarChar(32), value: ticket.billCode ?? '' },
+      { name: 'Bill_Code', type: sql.VarChar(32), value: billCode?.trim() || ticket.billCode || '' },
     ]);
     const header = sets[0]?.[0] ?? {};
     const payments = (sets[1] ?? []).map((row) => ({
@@ -99,32 +99,33 @@ export class TicketCorrectionService {
 
   async create(dto: CreateCorrectionDto, approvedBy: string) {
     const ticket = await this.requireTicket(dto.ticketNo);
+    const billCode = dto.billCode?.trim() || ticket.billCode?.trim() || '';
     const oldPay = toPosPaymentCode(dto.oldTipeBayar);
     const newPay = toPosPaymentCode(dto.newTipeBayar);
-    if (!ticket.billCode?.trim()) {
-      throw new BadRequestException('Tiket belum punya bill code.');
+    if (!billCode) {
+      throw new BadRequestException('Bill code wajib diisi.');
     }
     if (!oldPay) {
       throw new BadRequestException('Tipe bayar lama wajib diisi.');
     }
-    let targetClientId = dto.targetClientId?.trim() || null;
-    if (!targetClientId) {
-      const validateSets = await this.pos.procedure('dbo.SP_TICKET_VALIDATE_TRX', [
-        { name: 'Store_ID', type: sql.VarChar(20), value: ticket.idStore },
-        { name: 'Bill_Code', type: sql.VarChar(32), value: ticket.billCode.trim() },
-      ]);
-      targetClientId = text(validateSets[0]?.[0]?.Client_ID) || null;
-    }
+    const validateSets = await this.pos.procedure('dbo.SP_TICKET_VALIDATE_TRX', [
+      { name: 'Store_ID', type: sql.VarChar(20), value: ticket.idStore },
+      { name: 'Bill_Code', type: sql.VarChar(32), value: billCode },
+    ]);
+    const header = validateSets[0]?.[0] ?? {};
+    const targetClientId = dto.targetClientId?.trim() || text(header.Client_ID) || null;
+    const newOrderOnline = yn(dto.orderOnline);
+    const newCod = yn(dto.cod);
     const sets = await this.pos.procedure('dbo.SP_TICKET_CREATE_CORRECTION', [
       { name: 'Ticket_No', type: sql.VarChar(50), value: ticket.id },
       { name: 'Store_ID', type: sql.VarChar(20), value: ticket.idStore },
-      { name: 'Bill_Code', type: sql.VarChar(32), value: ticket.billCode.trim() },
+      { name: 'Bill_Code', type: sql.VarChar(32), value: billCode },
       { name: 'Old_Tipe_Bayar', type: sql.VarChar(50), value: oldPay },
       { name: 'New_Tipe_Bayar', type: sql.VarChar(50), value: newPay },
       { name: 'Approved_By', type: sql.VarChar(50), value: approvedBy.trim() },
       { name: 'ID_TR_SALES_PAYMENT_DETAIL', type: sql.VarChar(32), value: null },
-      { name: 'New_Order_Online', type: sql.VarChar(1), value: yn(dto.orderOnline) },
-      { name: 'New_COD', type: sql.VarChar(1), value: yn(dto.cod) },
+      { name: 'New_Order_Online', type: sql.VarChar(1), value: newOrderOnline },
+      { name: 'New_COD', type: sql.VarChar(1), value: newCod },
       {
         name: 'Target_Client_ID',
         type: sql.VarChar(20),
@@ -132,7 +133,68 @@ export class TicketCorrectionService {
       },
       { name: 'Notes', type: sql.VarChar(300), value: null },
     ]);
-    return this.readAction(sets[0]?.[0], 'SP koreksi tidak mengembalikan hasil.');
+    const row = sets[0]?.[0];
+    if (row && flag(row.Success) && text(row.Error_Code) === 'ALREADY_EXISTS') {
+      const existingStatus = text(row.Status).toUpperCase();
+      if (
+        existingStatus === 'PENDING' ||
+        existingStatus === 'COMPLETED' ||
+        existingStatus === 'COMPLETED_SERVER_ONLY'
+      ) {
+        throw new BadRequestException(
+          `Tiket ${ticket.id} sudah berstatus ${existingStatus}.`,
+        );
+      }
+      const matchCount = Number(header.Match_Count ?? 0);
+      if (billCode.length === 12 && matchCount > 1) {
+        throw new BadRequestException(
+          `Bill Code 12 digit "${billCode}" cocok dengan lebih dari 1 transaksi di toko ${ticket.idStore}. Gunakan ID_TR_SALES_HEADER 32 digit.`,
+        );
+      }
+      const resolvedBill = flag(header.Found_On_Server)
+        ? text(header.Bill_Code) || billCode
+        : billCode;
+      const oldOrderOnline = flag(header.Found_On_Server)
+        ? text(header.Order_Online) || '0'
+        : null;
+      const oldCod = flag(header.Found_On_Server) ? text(header.COD) || '0' : null;
+      const trxDateRaw = header.Tanggal_Transaksi;
+      const trxDate =
+        trxDateRaw instanceof Date
+          ? trxDateRaw
+          : trxDateRaw
+            ? new Date(String(trxDateRaw))
+            : null;
+      const validTrxDate = trxDate && !Number.isNaN(trxDate.getTime()) ? trxDate : null;
+      const resolvedTarget = targetClientId || 'AUTO_FIND';
+
+      const updated = await this.pos.requeueCorrection({
+        ticketNo: ticket.id,
+        storeId: ticket.idStore,
+        billCode: resolvedBill,
+        oldTipeBayar: oldPay,
+        newTipeBayar: newPay,
+        oldOrderOnline,
+        newOrderOnline,
+        oldCod,
+        newCod,
+        trxDate: validTrxDate,
+        targetClientId: resolvedTarget,
+        approvedBy: approvedBy.trim(),
+      });
+      if (!updated) {
+        throw new BadRequestException('Antrean koreksi tidak dapat diajukan ulang.');
+      }
+      return {
+        success: true,
+        message: `Antrean koreksi diajukan ulang. Menunggu POS lokal (${updated.targetClientId}) menerapkan perubahan.`,
+        errorCode: null,
+        correctionId: updated.correctionId || null,
+        status: updated.status || 'PENDING',
+        targetClientId: updated.targetClientId || null,
+      };
+    }
+    return this.readAction(row, 'SP koreksi tidak mengembalikan hasil.');
   }
 
   async cancel(ticketNo: string, cancelledBy: string, reason?: string) {

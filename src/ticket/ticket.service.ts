@@ -24,22 +24,37 @@ export class TicketService {
     private readonly posSqlService: PosSqlService,
   ) {}
 
-  private async attachStoreStatus<T extends { idStore: string }>(
+  private async attachStoreStatus<T extends { id: string; idStore: string }>(
     tickets: T[],
-  ): Promise<Array<T & { storeOnline?: boolean; storeAppVersion?: string | null }>> {
+  ): Promise<
+    Array<
+      T & {
+        storeOnline?: boolean;
+        storeAppVersion?: string | null;
+        correctionStatus?: string | null;
+        correctionError?: string | null;
+      }
+    >
+  > {
     if (!tickets.length) return tickets;
     try {
-      const statusMap = await this.posSqlService.getStoreStatuses(tickets.map((t) => t.idStore));
+      const [statusMap, correctionMap] = await Promise.all([
+        this.posSqlService.getStoreStatuses(tickets.map((t) => t.idStore)),
+        this.posSqlService.getCorrectionStatuses(tickets.map((t) => t.id)),
+      ]);
       return tickets.map((t) => {
         const st = statusMap.get((t.idStore ?? '').trim());
+        const corr = correctionMap.get((t.id ?? '').trim());
         return {
           ...t,
           storeOnline: st?.isOnline ?? false,
           storeAppVersion: st?.appVersion ?? null,
+          correctionStatus: corr?.status ?? null,
+          correctionError: corr?.error ?? null,
         };
       });
     } catch (err) {
-      this.logger.warn(`Failed to fetch store heartbeat status: ${normalizeErrMsg(err)}`);
+      this.logger.warn(`Failed to fetch POS store/correction status: ${normalizeErrMsg(err)}`);
       return tickets;
     }
   }
